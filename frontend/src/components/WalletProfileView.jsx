@@ -8,6 +8,7 @@ import useSwipeBack from '../hooks/useSwipeBack';
 import usePullToRefresh from '../hooks/usePullToRefresh';
 import ProfileCoinTile, { ProfileCoinTileSkeleton } from './ProfileCoinTile';
 import { fetchWalletPositions, shortAgo } from '../utils/walletPositions';
+import { fetchWalletAnalytics, getWalletAnalyticsSnapshot, warmWalletProfiles } from '../utils/walletData';
 import './ProfileView.css';
 import './WalletProfileView.css';
 
@@ -165,8 +166,8 @@ const parseTrade = (t) => {
 };
 
 const WalletProfileView = ({ walletAddress, profileHint = {}, onBack, onCoinClick, onOpenPosition }) => {
-  const [stats, setStats] = useState(null);
-  const [statsLoading, setStatsLoading] = useState(true);
+  const [stats, setStats] = useState(() => getWalletAnalyticsSnapshot(walletAddress));
+  const [statsLoading, setStatsLoading] = useState(() => !getWalletAnalyticsSnapshot(walletAddress));
   const [statsError, setStatsError] = useState(null);
   const [coins, setCoins] = useState([]);
   const [coinsLoading, setCoinsLoading] = useState(true);
@@ -218,8 +219,11 @@ const WalletProfileView = ({ walletAddress, profileHint = {}, onBack, onCoinClic
   // Fetch aggregate wallet analytics — also callable directly (pull-to-refresh)
   const loadStats = useCallback((silent = false) => {
     if (!walletAddress) return Promise.resolve();
-    if (!silent) { setStatsLoading(true); setStatsError(null); }
-    return fetchJsonWithTimeout(getFullApiUrl(`/api/wallet/${walletAddress}`))
+    if (!silent) {
+      setStatsLoading(!getWalletAnalyticsSnapshot(walletAddress));
+      setStatsError(null);
+    }
+    return fetchWalletAnalytics(walletAddress, { force: silent })
       .then((d) => { if (d.success) setStats(d); else setStatsError('No data'); })
       .catch((e) => setStatsError(e.name === 'AbortError' ? 'Timed out' : e.message))
       .finally(() => setStatsLoading(false));
@@ -259,16 +263,20 @@ const WalletProfileView = ({ walletAddress, profileHint = {}, onBack, onCoinClic
 
   useEffect(() => {
     let cancelled = false;
-    setStats(null);
+    setStats(getWalletAnalyticsSnapshot(walletAddress));
     Promise.resolve().then(() => { if (!cancelled) loadStats(); });
     return () => { cancelled = true; };
-  }, [loadStats]);
+  }, [loadStats, walletAddress]);
 
   useEffect(() => {
     let cancelled = false;
     Promise.resolve().then(() => { if (!cancelled) loadCoins(); });
     return () => { cancelled = true; };
   }, [loadCoins]);
+
+  useEffect(() => {
+    if (walletAddress) warmWalletProfiles([walletAddress], { priority: true }).catch(() => {});
+  }, [walletAddress]);
 
   // Pulling down from the top re-checks this wallet for new trades/stats.
   const { containerRef: pullRef, pullY, refreshing } = usePullToRefresh({

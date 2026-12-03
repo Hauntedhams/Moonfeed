@@ -2372,8 +2372,21 @@
 
 .pv-tracked-toggle {
   display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 12px 16px 4px;
+}
+
+.pv-tracked-toggle .tracked-filter-bar {
+  width: 100%;
+  margin-left: 0;
+  box-sizing: border-box;
+}
+
+.pv-tracked-toggle .tracked-filter-bar select {
+  flex: 1;
+  max-width: none;
 }
 
 .pv-tracked-toggle-btn {

@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { getFullApiUrl } from '../config/api';
 import WalletPopup from './WalletPopup';
 import { WalletChip } from '../utils/walletIdentity';
+import { fetchTopTraders, useTopTraders } from '../utils/topTraders';
+import { warmWalletProfiles } from '../utils/walletData';
 import './TopTradersList.css';
 
 // Remembers each coin's scroll position across opens/closes (and even a full
@@ -10,114 +11,22 @@ import './TopTradersList.css';
 const scrollPositions = new Map();
 
 const TopTradersList = ({ coinAddress, isExpanded, preload = false, isOpen = true, previewLimit = 3, onWalletClick = null, onCountChange = null }) => {
-  const [traders, setTraders] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [loaded, setLoaded] = useState(false);
-  const [error, setError] = useState(null);
+  const { traders, loading, loaded, error } = useTopTraders(
+    coinAddress,
+    Boolean(isExpanded || preload || isOpen),
+  );
   const [selectedWallet, setSelectedWallet] = useState(null);
   const [selectedTraderData, setSelectedTraderData] = useState(null);
-  const loadingRef = useRef(false); // Prevent duplicate calls
   const scrollWindowRef = useRef(null);
 
-  // Load when the card is expanded or settled in view (preload), once per coin.
   useEffect(() => {
-    if (coinAddress && (isExpanded || preload) && !loaded && !loading && !loadingRef.current) {
-      loadTopTraders();
-    }
-  }, [coinAddress, isExpanded, preload]);
+    if (loaded) onCountChange?.(traders.length);
+  }, [loaded, traders.length, onCountChange]);
 
-  const loadTopTraders = async () => {
-    if (!coinAddress) {
-      console.error('❌ No coin address provided');
-      setError('No coin address provided');
-      return;
-    }
-
-    // Prevent duplicate concurrent calls
-    if (loadingRef.current) {
-      console.warn('⚠️ Already loading, skipping duplicate call');
-      return;
-    }
-
-    loadingRef.current = true;
-    setLoading(true);
-    setError(null);
-
-    try {
-      const url = getFullApiUrl(`/api/top-traders/${coinAddress}`);
-      console.log(`🔍 Loading top traders for: ${coinAddress}`);
-      console.log(`📡 Request URL: ${url}`);
-      
-      // Add timeout for mobile devices
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 15000); // 15 second timeout
-      
-      const response = await fetch(url, {
-        signal: controller.signal,
-        headers: {
-          'Accept': 'application/json',
-          'Content-Type': 'application/json'
-        }
-      });
-      
-      clearTimeout(timeoutId);
-      
-      console.log(`📊 Response status: ${response.status} ${response.statusText}`);
-      console.log(`📊 Response ok: ${response.ok}`);
-      
-      const result = await response.json();
-      console.log(`📦 Response data:`, result);
-      console.log(`📦 Has success field: ${result.hasOwnProperty('success')}, value: ${result.success}`);
-      console.log(`📦 Has data field: ${result.hasOwnProperty('data')}, is array: ${Array.isArray(result.data)}, length: ${result.data?.length}`);
-
-      if (!response.ok) {
-        console.error(`❌ Response not OK: ${response.status}`);
-        throw new Error(result.error || result.details || `HTTP ${response.status}: Failed to fetch top traders`);
-      }
-
-      if (result.success && result.data) {
-        console.log(`✅ Setting ${result.data.length} traders to state`);
-        setTraders(result.data);
-        setLoaded(true);
-        onCountChange?.(result.data.length);
-        console.log(`✅ Successfully loaded ${result.data.length} top traders`);
-      } else {
-        console.error('❌ Invalid response format:', {
-          success: result.success,
-          hasData: !!result.data,
-          dataType: typeof result.data,
-          isArray: Array.isArray(result.data)
-        });
-        throw new Error('Invalid response format - missing success or data field');
-      }
-
-    } catch (err) {
-      console.error('❌ Error loading top traders:', err);
-      console.error('❌ Error details:', {
-        name: err.name,
-        message: err.message,
-        stack: err.stack
-      });
-      
-      // Better error messages for users
-      if (err.name === 'AbortError') {
-        setError('Request timed out. Please try again.');
-      } else if (err.message.includes('no remaining credits')) {
-        setError('Top trader data is temporarily unavailable.');
-      } else if (err.message === 'Failed to fetch' || err.message === 'Load failed' || err.name === 'TypeError') {
-        // Exact browser network-level errors (not backend error messages)
-        setError('Network error. Please check your connection.');
-      } else {
-        setError(err.message || 'Failed to load top traders');
-      }
-      
-      setLoaded(false); // Allow retry
-    } finally {
-      setLoading(false);
-      loadingRef.current = false;
-      console.log(`🏁 loadTopTraders finished. Loading: false`);
-    }
-  };
+  useEffect(() => {
+    if (!loaded || !traders.length) return;
+    warmWalletProfiles(traders.slice(0, 3).map((trader) => trader.wallet)).catch(() => {});
+  }, [loaded, traders]);
 
   // Restore the saved scroll position once the list is open and populated —
   // e.g. after tapping a wallet's profile and coming back.
@@ -133,30 +42,12 @@ const TopTradersList = ({ coinAddress, isExpanded, preload = false, isOpen = tru
     scrollPositions.set(coinAddress, e.currentTarget.scrollTop);
   };
 
-  const formatWallet = (wallet) => {
-    if (!wallet) return 'Unknown';
-    // Short format: F8..dt (2 chars + .. + 2 chars)
-    return `${wallet.slice(0, 2)}..${wallet.slice(-2)}`;
-  };
-
-  const formatTokenAmount = (amount) => {
-    if (amount === 0) return '-';
-    if (amount >= 1000000) return `${(amount / 1000000).toFixed(1)}M`;
-    if (amount >= 1000) return `${(amount / 1000).toFixed(1)}K`;
-    return amount.toFixed(0);
-  };
-
   const formatCurrency = (amount) => {
     if (amount === 0) return '-';
     const absAmount = Math.abs(amount);
     if (absAmount >= 1000000) return `$${(absAmount / 1000000).toFixed(1)}M`;
     if (absAmount >= 1000) return `$${(absAmount / 1000).toFixed(1)}K`;
     return `$${absAmount.toFixed(0)}`;
-  };
-
-  const formatTransactionCount = (count) => {
-    if (!count) return '';
-    return ` / ${count} txns`;
   };
 
   if (!isExpanded && !preload && !loaded && !loading) {
@@ -167,7 +58,7 @@ const TopTradersList = ({ coinAddress, isExpanded, preload = false, isOpen = tru
     );
   }
 
-  if (loading) {
+  if (loading && traders.length === 0) {
     return (
       <div className="traders-loading">
         <div className="traders-loader" />
@@ -176,13 +67,13 @@ const TopTradersList = ({ coinAddress, isExpanded, preload = false, isOpen = tru
     );
   }
 
-  if (error) {
+  if (error && traders.length === 0) {
     return (
       <div className="traders-error">
         <p>❌ {error}</p>
         <button 
           className="retry-btn"
-          onClick={loadTopTraders}
+          onClick={() => fetchTopTraders(coinAddress, { force: true }).catch(() => {})}
         >
           Try Again
         </button>
@@ -216,6 +107,7 @@ const TopTradersList = ({ coinAddress, isExpanded, preload = false, isOpen = tru
                     onClick={() => {
                       if (!isOpen) return;
                       if (onWalletClick) {
+                        warmWalletProfiles([trader.wallet], { priority: true }).catch(() => {});
                         onWalletClick(trader.wallet, {
                           displayName: trader.username || trader.name || trader.handle || trader.label || null,
                           mint: coinAddress,

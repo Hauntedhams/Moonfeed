@@ -16,6 +16,7 @@ import { PublicKey } from '@solana/web3.js';
 import { loadTradingWallet } from '../utils/instantTradeWallet';
 
 const STORAGE = 'moonfeed_wallet_view'; // 'main' | 'instant' | 'disconnected' | (unset = auto)
+const EXTERNAL_WALLETS_STORAGE = 'moonfeed_external_wallets';
 const VALID = new Set(['main', 'instant', 'disconnected', 'auto']);
 
 const readPreference = () => {
@@ -24,6 +25,17 @@ const readPreference = () => {
     return stored && VALID.has(stored) ? stored : 'auto';
   } catch {
     return 'auto';
+  }
+};
+
+const readExternalWallets = () => {
+  try {
+    const stored = JSON.parse(localStorage.getItem(EXTERNAL_WALLETS_STORAGE) || '[]');
+    return Array.isArray(stored)
+      ? stored.filter((wallet) => wallet?.address && wallet?.walletName).slice(0, 8)
+      : [];
+  } catch {
+    return [];
   }
 };
 
@@ -105,6 +117,8 @@ export function useActiveWalletIdentity({ demoPublicKey = null } = {}) {
   const view = useWalletView();
   const adapter = useWallet();
   const mainAddress = adapter.publicKey ? adapter.publicKey.toString() : null;
+  const [externalWallets, setExternalWallets] = useState(readExternalWallets);
+  const [pendingExternal, setPendingExternal] = useState(null);
   const resolved = resolveIdentity({
     preference: view.preference,
     instantAddress: view.instantWallet?.publicKey || null,
@@ -119,6 +133,29 @@ export function useActiveWalletIdentity({ demoPublicKey = null } = {}) {
     if (demoPublicKey && resolved.reason === 'demo') return demoPublicKey;
     try { return new PublicKey(resolved.address); } catch { return null; }
   }, [resolved.address, resolved.reason, demoPublicKey]);
+
+  useEffect(() => {
+    if (!adapter.connected || !mainAddress) return;
+    const walletName = adapter.wallet?.adapter?.name;
+    if (!walletName) return;
+    setExternalWallets((previous) => {
+      const next = [
+        { address: mainAddress, walletName, lastUsedAt: Date.now() },
+        ...previous.filter((wallet) => wallet.address !== mainAddress),
+      ].slice(0, 8);
+      try { localStorage.setItem(EXTERNAL_WALLETS_STORAGE, JSON.stringify(next)); } catch { /* private mode */ }
+      return next;
+    });
+  }, [adapter.connected, adapter.wallet, mainAddress]);
+
+  useEffect(() => {
+    if (!pendingExternal || adapter.connected || adapter.connecting) return;
+    const selectedName = adapter.wallet?.adapter?.name;
+    if (selectedName !== pendingExternal.walletName) return;
+    adapter.connect()
+      .catch((error) => console.warn('[wallet-view] saved wallet reconnect failed:', error?.message))
+      .finally(() => setPendingExternal(null));
+  }, [adapter, pendingExternal]);
 
   // Switching to the main wallet: if the adapter remembers a wallet, reconnect
   // it silently; only fall back to onboarding (caller-provided) when there is
@@ -137,6 +174,38 @@ export function useActiveWalletIdentity({ demoPublicKey = null } = {}) {
     onNeedsConnect?.();
   }, [view, adapter]);
 
+  const switchToExternal = useCallback(async (address, { onNeedsConnect } = {}) => {
+    const saved = externalWallets.find((wallet) => wallet.address === address);
+    if (!saved) {
+      onNeedsConnect?.();
+      return;
+    }
+    view.setMode('main');
+    if (mainAddress === address && adapter.connected) return;
+
+    try {
+      if (adapter.connected) await adapter.disconnect();
+      setPendingExternal(saved);
+      adapter.select(saved.walletName);
+      setTimeout(() => {
+        const available = (adapter.wallets || []).some((wallet) => wallet?.adapter?.name === saved.walletName);
+        if (!available) onNeedsConnect?.();
+      }, 0);
+    } catch (error) {
+      console.warn('[wallet-view] wallet switch failed:', error?.message);
+      setPendingExternal(null);
+      onNeedsConnect?.();
+    }
+  }, [adapter, externalWallets, mainAddress, view]);
+
+  const forgetExternal = useCallback((address) => {
+    setExternalWallets((previous) => {
+      const next = previous.filter((wallet) => wallet.address !== address);
+      try { localStorage.setItem(EXTERNAL_WALLETS_STORAGE, JSON.stringify(next)); } catch { /* private mode */ }
+      return next;
+    });
+  }, []);
+
   return {
     ...view,
     ...resolved,
@@ -145,6 +214,9 @@ export function useActiveWalletIdentity({ demoPublicKey = null } = {}) {
     mainConnected: Boolean(adapter.connected && adapter.publicKey),
     mainConnecting: Boolean(adapter.connecting),
     mainRemembered: Boolean(adapter.wallet),
+    externalWallets,
+    forgetExternal,
+    switchToExternal,
     switchTo,
   };
 }

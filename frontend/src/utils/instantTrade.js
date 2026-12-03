@@ -527,8 +527,8 @@ export async function listTradingWalletTokens() {
   return Array.isArray(data.tokens) ? data.tokens : [];
 }
 
-/** Withdraw the trading wallet's FULL balance of one token to a destination address. */
-export async function withdrawToken(mint, destination) {
+/** Withdraw an exact raw token amount, or the full balance when amountRaw is omitted. */
+export async function withdrawToken(mint, destination, amountRaw = null) {
   const keypair = await getTradingKeypair();
   if (!keypair) throw new Error('No trading wallet set up');
   const destKey = new PublicKey(String(destination).trim()); // throws on invalid address
@@ -538,7 +538,12 @@ export async function withdrawToken(mint, destination) {
   const built = await api('/api/instant-trade/build-withdraw-token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ wallet: keypair.publicKey.toBase58(), mint, destination: destKey.toBase58() }),
+    body: JSON.stringify({
+      wallet: keypair.publicKey.toBase58(),
+      mint,
+      destination: destKey.toBase58(),
+      ...(amountRaw != null ? { amountRaw: String(amountRaw) } : {}),
+    }),
   });
 
   let sent;

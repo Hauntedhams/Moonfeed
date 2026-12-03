@@ -531,6 +531,10 @@ function getFeed({ limit = 80 } = {}) {
   };
 }
 
+function getMomentumSnapshot() {
+  return [...tweets.values()];
+}
+
 function writeFrame(res, frame) {
   try {
     res.write(frame);
@@ -576,4 +580,4 @@ function getStatus() {
   };
 }
 
-module.exports = { start, isEnabled, getFeed, attachStream, getStatus, setCoinPoolGetter };
+module.exports = { start, isEnabled, getFeed, getMomentumSnapshot, attachStream, getStatus, setCoinPoolGetter };

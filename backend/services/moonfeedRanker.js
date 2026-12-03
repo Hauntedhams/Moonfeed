@@ -190,6 +190,10 @@ function scoreCoin(coin, bot = botSignal(coin)) {
   // Seen by more than one data source = stronger signal
   if ((coin.sourceCount || (coin.sources || []).length) >= 2) score += 4;
 
+  // Bounded X momentum bonus. Hard safety/activity gates run before scoring,
+  // so social attention can never rescue an otherwise rejected coin.
+  score += clamp(num(coin.xRankingBonus), 0, 14);
+
   // Dent for bot suspicion
   score -= bot.score * 40;
 

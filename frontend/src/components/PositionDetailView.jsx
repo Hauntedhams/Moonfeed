@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getFullApiUrl, fetchJsonWithTimeout } from '../config/api';
 import NativeChart from './NativeChart';
 import { useTrackedWallets } from '../contexts/TrackedWalletsContext';
 import { AnimalSilhouetteAvatar, buildWalletName, gradientForWallet, shortWalletAddress } from '../utils/walletIdentity';
 import { fetchTokenPairInfo } from '../utils/tokenPairInfo';
 import { tfIndexForEntryTime } from '../utils/chartTimeframes';
+import { fetchWalletPosition, getWalletPositionSnapshot, warmWalletProfiles } from '../utils/walletData';
 import './PositionDetailView.css';
 
 const formatCurrency = (amount) => {
@@ -55,8 +55,7 @@ const tfIndexForHold = (secs) => {
  * a single wallet+token position.
  */
 function PositionDetailView({ walletAddress, mint, profileHint = {}, onBack, onOpenProfile, onMimicTrade, onCoinClick }) {
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState(() => getWalletPositionSnapshot(walletAddress, mint));
   const [error, setError] = useState(null);
   const [chartPrice, setChartPrice] = useState(null);
   const [tokenBanner, setTokenBanner] = useState(profileHint?.tokenBanner || profileHint?.banner || profileHint?.tokenImage || null);
@@ -114,16 +113,15 @@ function PositionDetailView({ walletAddress, mint, profileHint = {}, onBack, onO
   useEffect(() => {
     if (!walletAddress || !mint) return;
     let cancelled = false;
-    setLoading(true);
+    setData(getWalletPositionSnapshot(walletAddress, mint));
     setError(null);
-    setData(null);
     setChartPrice(null);
     setChartFocusTime(null);
     setZoomedPin(null);
-    fetchJsonWithTimeout(getFullApiUrl(`/api/wallet/${walletAddress}/position/${mint}`))
+    warmWalletProfiles([walletAddress], { priority: true }).catch(() => {});
+    fetchWalletPosition(walletAddress, mint)
       .then((d) => { if (!cancelled) setData(d); })
-      .catch((e) => { if (!cancelled) setError(e.message); })
-      .finally(() => { if (!cancelled) setLoading(false); });
+      .catch((e) => { if (!cancelled) setError(e.message); });
     return () => { cancelled = true; };
   }, [walletAddress, mint]);
 

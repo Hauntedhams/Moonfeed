@@ -1224,6 +1224,7 @@ function App() {
         >
         <Suspense fallback={null}>
           <WalletProfileView
+            key={walletProfile.address}
             walletAddress={walletProfile.address}
             profileHint={walletProfile}
             onBack={() => navigateBack('wpv')}
@@ -1253,6 +1254,7 @@ function App() {
         >
         <Suspense fallback={null}>
           <PositionDetailView
+            key={`${positionDetail.wallet}:${positionDetail.mint}`}
             walletAddress={positionDetail.wallet}
             mint={positionDetail.mint}
             profileHint={positionDetail.profileHint}
@@ -1332,4 +1334,3 @@ function App() {
 }
 
 export default App
-

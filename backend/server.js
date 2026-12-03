@@ -1065,6 +1065,95 @@ app.post('/api/coins/enrich-single', async (req, res) => {
   }
 });
 
+const artworkBatchCache = new Map();
+const ARTWORK_BATCH_CACHE_TTL = 10 * 60 * 1000;
+
+app.post('/api/coins/artwork-batch', async (req, res) => {
+  try {
+    const suppliedCoins = Array.isArray(req.body?.coins) ? req.body.coins.slice(0, 24) : [];
+    const coins = suppliedCoins
+      .map((coin) => ({
+        mintAddress: coin?.mintAddress || coin?.tokenAddress || coin?.address,
+        symbol: coin?.symbol,
+        image: coin?.profileImage || coin?.image || coin?.logo || coin?.icon,
+        banner: coin?.banner || coin?.bannerImage || coin?.header || coin?.bannerUrl,
+      }))
+      .filter((coin) => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(coin.mintAddress));
+    const mints = [...new Set(coins.map((coin) => coin.mintAddress))];
+    if (!mints.length) return res.status(400).json({ success: false, error: 'No valid coin mints supplied' });
+
+    const fetch = require('node-fetch');
+    const foundPairs = new Map();
+    const misses = mints.filter((mint) => {
+      const cached = artworkBatchCache.get(mint);
+      return !cached || Date.now() - cached.timestamp >= ARTWORK_BATCH_CACHE_TTL;
+    });
+    for (let index = 0; index < misses.length; index += 24) {
+      const batch = misses.slice(index, index + 24);
+      const response = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${batch.join(',')}`, {
+        headers: { 'User-Agent': 'Moonfeed/1.0' },
+        timeout: 5000,
+      });
+      if (!response.ok) continue;
+      const data = await response.json();
+      for (const pair of data.pairs || []) {
+        const addresses = [pair.baseToken?.address, pair.quoteToken?.address].filter(Boolean);
+        for (const mint of addresses) {
+          if (!misses.includes(mint)) continue;
+          const current = foundPairs.get(mint);
+          const liquidity = Number(pair.liquidity?.usd) || 0;
+          if (!current || liquidity > current.liquidity) {
+            foundPairs.set(mint, { pair, liquidity });
+          }
+        }
+      }
+    }
+
+    const result = {};
+    for (const coin of coins) {
+      const cached = artworkBatchCache.get(coin.mintAddress);
+      if (cached && Date.now() - cached.timestamp < ARTWORK_BATCH_CACHE_TTL) {
+        result[coin.mintAddress] = cached.data;
+        continue;
+      }
+      const pair = foundPairs.get(coin.mintAddress)?.pair;
+      const image = pair?.info?.imageUrl || pair?.baseToken?.imageUrl || coin.image || cached?.data?.image || null;
+      const banner = pair?.info?.header
+        || pair?.info?.websites?.find((site) => site?.imageUrl)?.imageUrl
+        || coin.banner
+        || cached?.data?.banner
+        || null;
+      const artwork = {
+        ...(image ? { image, profileImage: image } : {}),
+        ...(banner ? { banner } : {}),
+        ...((pair?.pairAddress || cached?.data?.pairAddress) ? {
+          pairAddress: pair?.pairAddress || cached.data.pairAddress,
+          poolAddress: pair?.pairAddress || cached.data.poolAddress || cached.data.pairAddress,
+        } : {}),
+        marketCap: pair?.fdv ?? pair?.marketCap ?? null,
+        volume24h: pair?.volume?.h24 ?? null,
+        priceUsd: pair?.priceUsd ?? null,
+        priceChange24h: pair?.priceChange?.h24 ?? null,
+      };
+      artworkBatchCache.set(coin.mintAddress, { data: artwork, timestamp: Date.now() });
+      result[coin.mintAddress] = artwork;
+    }
+    if (artworkBatchCache.size > 3000) {
+      artworkBatchCache.delete(artworkBatchCache.keys().next().value);
+    }
+
+    res.json({
+      success: true,
+      coins: result,
+      count: Object.keys(result).length,
+      cached: mints.length - misses.length,
+    });
+  } catch (error) {
+    console.error('❌ Artwork batch failed:', error.message);
+    res.status(502).json({ success: false, error: 'Artwork lookup failed', details: error.message });
+  }
+});
+
 // Get enrichment statistics
 app.get('/api/enrichment/stats', (req, res) => {
   const stats = onDemandEnrichment.getStats();
@@ -1212,7 +1301,78 @@ setInterval(() => {
 
 // Top traders cache to prevent duplicate API calls
 const topTradersCache = new Map();
+const topTraderRequests = new Map();
 const TOP_TRADERS_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+const TOP_TRADERS_STALE_MAX = 60 * 60 * 1000;
+
+function getTopTradersResponse(cached, { stale = false } = {}) {
+  return {
+    success: true,
+    data: cached.data,
+    count: cached.data.length,
+    cached: true,
+    stale,
+    timestamp: new Date(cached.timestamp).toISOString(),
+  };
+}
+
+function fetchAndCacheTopTraders(coinAddress) {
+  const pending = topTraderRequests.get(coinAddress);
+  if (pending) return pending;
+
+  const request = (async () => {
+    console.log(`🔍 Fetching top traders for: ${coinAddress}`);
+    const apiUrl = `${SOLANA_TRACKER_BASE_URL}/v2/pnl/tokens/${coinAddress}/traders?sort=realized&limit=100`;
+    const response = await fetch(apiUrl, {
+      method: 'GET',
+      signal: AbortSignal.timeout(8000),
+      headers: {
+        'x-api-key': SOLANA_TRACKER_API_KEY,
+        'Content-Type': 'application/json',
+      },
+    });
+
+    if (!response.ok) {
+      const error = new Error(`Trader data provider returned HTTP ${response.status}`);
+      error.status = response.status;
+      error.responseText = (await response.text()).slice(0, 300);
+      throw error;
+    }
+
+    const data = await response.json();
+    const rawTraders = Array.isArray(data.traders) ? data.traders : (Array.isArray(data) ? data : []);
+    const traders = rawTraders.map((trader) => ({
+      wallet: trader.wallet,
+      total_invested: trader.buyUsd ?? trader.invested ?? 0,
+      realized: trader.sellUsd ?? trader.proceeds ?? 0,
+      total: trader.pnl?.token?.realized ?? trader.pnl?.realized ?? 0,
+      unrealized: trader.pnl?.token?.unrealized ?? 0,
+      roi: trader.roi ?? 0,
+      counts: trader.counts ?? { buys: 0, sells: 0, total: 0 },
+    }));
+
+    const cached = { data: traders, timestamp: Date.now() };
+    topTradersCache.set(coinAddress, cached);
+    console.log(`✅ Fetched ${traders.length} top traders for ${coinAddress}`);
+    return cached;
+  })();
+
+  topTraderRequests.set(coinAddress, request);
+  request.catch(() => {}).finally(() => {
+    if (topTraderRequests.get(coinAddress) === request) topTraderRequests.delete(coinAddress);
+  });
+  return request;
+}
+
+function prewarmTopTraders(coinAddresses) {
+  for (const address of [...new Set(coinAddresses.filter(Boolean))].slice(0, 4)) {
+    const cached = topTradersCache.get(address);
+    if (cached && Date.now() - cached.timestamp < TOP_TRADERS_CACHE_TTL) continue;
+    fetchAndCacheTopTraders(address).catch((error) => {
+      console.warn(`⚠️ Top-trader prewarm failed for ${address.slice(0, 4)}…: ${error.message}`);
+    });
+  }
+}
 
 // Periodic sweep of TTL caches that otherwise only evict on read — entries for
 // keys never requested again would live forever and slowly exhaust the 512MB
@@ -1224,7 +1384,7 @@ setInterval(() => {
     if (now - value.timestamp > GECKO_STALE_CACHE_MAX) { geckoCache.delete(key); removed++; }
   }
   for (const [key, value] of topTradersCache) {
-    if (now - value.timestamp > TOP_TRADERS_CACHE_TTL * 4) { topTradersCache.delete(key); removed++; }
+    if (now - value.timestamp > TOP_TRADERS_STALE_MAX) { topTradersCache.delete(key); removed++; }
   }
   for (const [key, value] of poolAddressCache) {
     if (now - value.timestamp > POOL_CACHE_TTL) { poolAddressCache.delete(key); removed++; }
@@ -2408,9 +2568,8 @@ app.get('/api/transactions/:mintAddress', async (req, res) => {
 
 // TOP TRADERS endpoint - Get top traders for a specific coin
 app.get('/api/top-traders/:coinAddress', async (req, res) => {
+  const { coinAddress } = req.params;
   try {
-    const { coinAddress } = req.params;
-    
     if (!coinAddress) {
       return res.status(400).json({
         success: false,
@@ -2423,112 +2582,45 @@ app.get('/api/top-traders/:coinAddress', async (req, res) => {
       console.warn(`⚠️ Suspicious coin address length: ${coinAddress.length}`);
     }
 
-    // Check cache first
     const cached = topTradersCache.get(coinAddress);
-    if (cached && (Date.now() - cached.timestamp) < TOP_TRADERS_CACHE_TTL) {
+    const cacheAge = cached ? Date.now() - cached.timestamp : Infinity;
+    if (cached && cacheAge < TOP_TRADERS_CACHE_TTL) {
       console.log(`💾 Returning cached top traders for: ${coinAddress} (age: ${Math.round((Date.now() - cached.timestamp) / 1000)}s)`);
-      return res.json({
-        success: true,
-        data: cached.data,
-        count: cached.data.length,
-        cached: true,
-        timestamp: new Date(cached.timestamp).toISOString()
+      return res.json(getTopTradersResponse(cached));
+    }
+
+    if (cached && cacheAge < TOP_TRADERS_STALE_MAX) {
+      fetchAndCacheTopTraders(coinAddress).catch((error) => {
+        console.warn(`⚠️ Top-trader background refresh failed for ${coinAddress}: ${error.message}`);
       });
+      return res.json(getTopTradersResponse(cached, { stale: true }));
     }
 
-    console.log(`🔍 Fetching top traders for: ${coinAddress}`);
-
-    // PnL V2 endpoint (replaces deprecated /top-traders/{token})
-    const apiUrl = `${SOLANA_TRACKER_BASE_URL}/v2/pnl/tokens/${coinAddress}/traders?sort=realized&limit=100`;
-    console.log(`📡 API URL: ${apiUrl}`);
-
-    const response = await fetch(apiUrl, {
-      method: 'GET',
-      signal: AbortSignal.timeout(8000),
-      headers: {
-        'x-api-key': SOLANA_TRACKER_API_KEY,
-        'Content-Type': 'application/json'
-      }
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error(`❌ Solana Tracker API error: ${response.status} ${response.statusText}`);
-      console.error(`❌ Response body: ${errorText.substring(0, 200)}`);
-      
-      // If we have stale cached data, return it rather than failing
-      if (cached) {
-        console.log(`⚠️ API error, returning stale cache (age: ${Math.round((Date.now() - cached.timestamp) / 1000)}s)`);
-        return res.json({
-          success: true,
-          data: cached.data,
-          count: cached.data.length,
-          cached: true,
-          stale: true,
-          timestamp: new Date(cached.timestamp).toISOString()
-        });
-      }
-
-      // User-friendly messages for common status codes
-      if (response.status === 522 || response.status === 524) {
-        throw new Error('Trader data service timed out. Please try again in a moment.');
-      } else if (response.status === 429) {
-        throw new Error('Rate limit reached. Please try again shortly.');
-      } else if (response.status === 401) {
-        throw new Error('Trader data service authentication error.');
-      } else if (response.status === 403) {
-        throw new Error('Top trader data is temporarily unavailable because the data provider has no remaining credits.');
-      } else if (response.status >= 500) {
-        throw new Error('Trader data service is temporarily unavailable.');
-      }
-      
-      throw new Error(`Trader data error (${response.status})`);
-    }
-
-    const data = await response.json();
-    
-    console.log(`✅ Raw API response:`, JSON.stringify(data).substring(0, 200));
-    
-    // PnL V2 response shape: { traders: [...], meta: {...}, pagination: {...} }
-    // Normalize to the shape the frontend expects
-    const rawTraders = Array.isArray(data.traders) ? data.traders : (Array.isArray(data) ? data : []);
-    const tradersArray = rawTraders.map(t => ({
-      wallet:          t.wallet,
-      total_invested:  t.buyUsd    ?? t.invested ?? 0,
-      realized:        t.sellUsd   ?? t.proceeds ?? 0,
-      total:           t.pnl?.token?.realized ?? t.pnl?.realized ?? 0,
-      unrealized:      t.pnl?.token?.unrealized ?? 0,
-      roi:             t.roi ?? 0,
-      counts:          t.counts ?? { buys: 0, sells: 0, total: 0 },
-    }));
-    
-    const traderCount = tradersArray.length;
-    console.log(`✅ Fetched ${traderCount} top traders for ${coinAddress}`);
-
-    topTradersCache.set(coinAddress, {
-      data: tradersArray,
-      timestamp: Date.now()
-    });
-
+    const refreshed = await fetchAndCacheTopTraders(coinAddress);
     res.json({
       success: true,
-      data: tradersArray,
-      count: traderCount,
+      data: refreshed.data,
+      count: refreshed.data.length,
       cached: false,
-      timestamp: new Date().toISOString()
+      timestamp: new Date(refreshed.timestamp).toISOString(),
     });
-
   } catch (error) {
     console.error('❌ Error fetching top traders:', error.message);
-    console.error('❌ Stack:', error.stack);
     const isTimeout = error.name === 'TimeoutError' || error.name === 'AbortError';
-    const isCreditsError = error.message.includes('no remaining credits');
+    const cached = topTradersCache.get(coinAddress);
+    if (cached && Date.now() - cached.timestamp < TOP_TRADERS_STALE_MAX) {
+      return res.json(getTopTradersResponse(cached, { stale: true }));
+    }
     res.status(isTimeout ? 504 : 500).json({
       success: false,
       error: isTimeout
         ? 'Top trader data request timed out. Please try again shortly.'
-        : isCreditsError ? error.message : 'Failed to fetch top traders',
-      details: error.message
+        : error.status === 429
+          ? 'Rate limit reached. Please try again shortly.'
+          : error.status === 403
+            ? 'Top trader data is temporarily unavailable.'
+            : 'Failed to fetch top traders',
+      details: error.responseText || error.message,
     });
   }
 });
@@ -2650,6 +2742,7 @@ app.get('/api/coins/new', async (req, res) => {
 // services/moonfeedRanker.js for the heuristics. Cached 90s, rebuilt in the
 // background so a Home-button press is always instant.
 const { rankMoonfeedCoins } = require('./services/moonfeedRanker');
+const { buildSignals: buildXSignals } = require('./services/xMomentumService');
 const MOONFEED_CACHE_TTL = 90 * 1000;
 let moonfeedCoins = [];
 let moonfeedLastBuild = 0;
@@ -2660,12 +2753,23 @@ async function buildMoonfeedCoins() {
   // Make sure the shared candidate pool exists (shares the in-flight build if any)
   await fetchDexscreenerTrendingBatch();
   const pool = [...dextrendingCoins, ...whalefeedCoins, ...currentCoins];
-  const withPrices = applyLivePrices(pool);
+  const trendSnapshot = xTrendsService.getMomentumSnapshot();
+  const xSignals = buildXSignals({
+    tweets: xFeedService.getMomentumSnapshot(),
+    trends: trendSnapshot.trends,
+    trendsUpdatedAt: trendSnapshot.updatedAt,
+  });
+  const withPrices = applyLivePrices(pool).map((coin) => {
+    const mint = coin.mintAddress || coin.address || coin.tokenAddress;
+    const signal = xSignals.get(mint);
+    return signal ? { ...coin, ...signal, trendingOnX: true } : coin;
+  });
   rugcheckBatchProcessor.enrichCoinsWithCache(withPrices);
   const { coins, dropped } = rankMoonfeedCoins(withPrices);
   moonfeedCoins = coins;
   moonfeedLastDropped = dropped;
   moonfeedLastBuild = Date.now();
+  prewarmTopTraders(coins.map((coin) => coin.mintAddress || coin.address || coin.tokenAddress));
   // Fill in lock status for the coins people will actually see first.
   try { rugcheckBatchProcessor.queueFeedCoins(coins.slice(0, 40), 'moonfeed'); } catch (_) { /* optional */ }
   console.log(`🌙 Moonfeed ranked: ${coins.length} coins from ${pool.length} candidates — dropped ${JSON.stringify(dropped)}`);
@@ -2696,6 +2800,7 @@ app.get('/api/coins/moonfeed', async (req, res) => {
       count: page.length,
       total: ranked.length,
       dropped: moonfeedLastDropped,
+      xMomentumCount: page.filter((coin) => coin.trendingOnX).length,
       builtAt: moonfeedLastBuild ? new Date(moonfeedLastBuild).toISOString() : null,
       timestamp: new Date().toISOString(),
     });

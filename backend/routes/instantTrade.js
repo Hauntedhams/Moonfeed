@@ -189,13 +189,13 @@ router.get('/tokens/:owner', async (req, res) => {
 
 /**
  * POST /api/instant-trade/build-withdraw-token
- * { wallet, mint, destination } — unsigned transfer of the wallet's FULL
- * balance of one token to the destination (dest ATA created idempotently).
+ * { wallet, mint, destination, amountRaw? } — unsigned token transfer.
+ * Omitting amountRaw sweeps the full balance.
  * Client signs locally; keys never touch the server.
  */
 router.post('/build-withdraw-token', async (req, res) => {
   try {
-    const { wallet, mint, destination } = req.body || {};
+    const { wallet, mint, destination, amountRaw: requestedAmountRaw } = req.body || {};
     if (!isBase58Key(wallet) || !isBase58Key(mint) || !isBase58Key(destination)) {
       return res.status(400).json({ success: false, error: 'Invalid wallet, mint or destination address' });
     }
@@ -227,14 +227,31 @@ router.post('/build-withdraw-token', async (req, res) => {
     const programId = sources[0].programId;
     const tokenProgramId = programId.equals(TOKEN_2022_PROGRAM_ID) ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID;
     const decimals = sources[0].decimals;
+    const availableRaw = sources.reduce((total, source) => total + source.raw, 0n);
+    let requestedRaw = availableRaw;
+    if (requestedAmountRaw != null && requestedAmountRaw !== '') {
+      if (!/^\d+$/.test(String(requestedAmountRaw))) {
+        return res.status(400).json({ success: false, error: 'Invalid token amount' });
+      }
+      requestedRaw = BigInt(String(requestedAmountRaw));
+      if (requestedRaw <= 0n) {
+        return res.status(400).json({ success: false, error: 'Token amount must be greater than zero' });
+      }
+      if (requestedRaw > availableRaw) {
+        return res.status(400).json({ success: false, error: 'Not enough tokens to withdraw' });
+      }
+    }
     const destAta = getAssociatedTokenAddressSync(mintKey, destKey, false, tokenProgramId, ASSOCIATED_TOKEN_PROGRAM_ID);
 
     const tx = new Transaction();
     tx.add(createAssociatedTokenAccountIdempotentInstruction(walletKey, destAta, destKey, mintKey, tokenProgramId, ASSOCIATED_TOKEN_PROGRAM_ID));
     let totalRaw = 0n;
     for (const source of sources) {
-      tx.add(createTransferCheckedInstruction(source.pubkey, mintKey, destAta, walletKey, source.raw, decimals, [], tokenProgramId));
-      totalRaw += source.raw;
+      const remainingRaw = requestedRaw - totalRaw;
+      if (remainingRaw <= 0n) break;
+      const sourceAmount = source.raw < remainingRaw ? source.raw : remainingRaw;
+      tx.add(createTransferCheckedInstruction(source.pubkey, mintKey, destAta, walletKey, sourceAmount, decimals, [], tokenProgramId));
+      totalRaw += sourceAmount;
     }
     const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash('confirmed');
     tx.recentBlockhash = blockhash;

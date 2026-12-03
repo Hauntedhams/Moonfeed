@@ -64,6 +64,8 @@ const fetchWithTimeout = (url, options = {}, ms = FETCH_TIMEOUT_MS) => {
 };
 
 const pendingWalletAnalytics = new Map();
+const pendingTrackerRequests = new Map();
+const pendingPositionDetails = new Map();
 const warmQueue = [];
 const warmingWallets = new Set();
 let warmQueueActive = false;
@@ -208,11 +210,18 @@ const processWarmQueue = async () => {
 
     warmingWallets.add(owner);
     try {
-      await fetchWalletAnalyticsData(owner, { allowStale: false });
+      const jobs = [fetchWalletAnalyticsData(owner, { allowStale: false })];
       if (item.includeTrades !== false) {
-        await callSolanaTrackerAPI(`/wallet/${owner}/trades`, `wallet-trades-${owner}`).catch((error) => {
-          console.warn(`⚠️ Warm wallet trades failed for ${owner.slice(0, 4)}...: ${error.message}`);
-        });
+        jobs.push(callSolanaTrackerAPI(`/wallet/${owner}/trades`, `wallet-trades-${owner}`));
+      }
+      if (item.includePositions !== false) {
+        jobs.push(fetchWalletPositions(owner, 200));
+      }
+      const results = await Promise.allSettled(jobs);
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          console.warn(`⚠️ Warm wallet data failed for ${owner.slice(0, 4)}...: ${result.reason?.message}`);
+        }
       }
     } catch (error) {
       console.warn(`⚠️ Warm wallet analytics failed for ${owner.slice(0, 4)}...: ${error.details || error.message}`);
@@ -243,7 +252,30 @@ const callSolanaTrackerAPI = async (endpoint, cacheKey) => {
     return { data: freshCached.data, cached: true, timestamp: new Date(freshCached.timestamp).toISOString() };
   }
 
-  // Fetch from API
+  const refresh = () => {
+    const pending = pendingTrackerRequests.get(cacheKey);
+    if (pending) return pending;
+    const request = fetchSolanaTrackerData(endpoint, cacheKey)
+      .finally(() => pendingTrackerRequests.delete(cacheKey));
+    pendingTrackerRequests.set(cacheKey, request);
+    return request;
+  };
+
+  if (cached && Date.now() - cached.timestamp < WALLET_STALE_CACHE_MAX) {
+    refresh().catch(() => {});
+    return {
+      data: cached.data,
+      cached: true,
+      stale: true,
+      timestamp: new Date(cached.timestamp).toISOString(),
+    };
+  }
+  return refresh();
+};
+
+const fetchSolanaTrackerData = async (endpoint, cacheKey) => {
+  const SOLANA_TRACKER_API_KEY = process.env.SOLANA_TRACKER_API_KEY;
+  const SOLANA_TRACKER_BASE_URL = 'https://data.solanatracker.io';
   const apiUrl = `${SOLANA_TRACKER_BASE_URL}${endpoint}`;
   console.log(`📡 API URL: ${apiUrl}`);
 
@@ -259,13 +291,6 @@ const callSolanaTrackerAPI = async (endpoint, cacheKey) => {
     const errorText = await response.text();
     console.error(`❌ Solana Tracker API error: ${response.status} ${response.statusText}`);
     console.error(`❌ Response body: ${errorText}`);
-    
-    // If we have stale cached data, return it rather than failing
-    if (cached) {
-      console.log(`⚠️ API error, returning stale cache (age: ${Math.round((Date.now() - cached.timestamp) / 1000)}s)`);
-      return { data: cached.data, cached: true, stale: true, timestamp: new Date(cached.timestamp).toISOString() };
-    }
-    
     throw new Error(`API error: ${response.status} - ${errorText}`);
   }
 
@@ -294,18 +319,26 @@ const POSITION_CACHE_TTL = 60 * 1000; // 1 minute — position value moves with 
 router.post('/warm', (req, res) => {
   const wallets = Array.isArray(req.body?.wallets) ? req.body.wallets : [];
   const includeTrades = req.body?.includeTrades !== false;
+  const includePositions = req.body?.includePositions === true;
+  const priority = req.body?.priority === true;
 
   const queued = [];
   for (const wallet of wallets.slice(0, 20)) {
     const address = typeof wallet === 'string' ? wallet : wallet?.address;
     if (!address || address.length < 32 || address.length > 60) continue;
-    if (warmingWallets.has(address) || warmQueue.some((item) => item.address === address)) continue;
+    const queuedIndex = warmQueue.findIndex((item) => item.address === address);
+    if (warmingWallets.has(address)) continue;
+    if (queuedIndex >= 0 && !priority) continue;
+    if (queuedIndex >= 0) warmQueue.splice(queuedIndex, 1);
 
     const analyticsFresh = getFreshWalletCache(`wallet-pnlv2-${address}`);
     const tradesFresh = getFreshWalletCache(`wallet-trades-${address}`);
-    if (analyticsFresh && (!includeTrades || tradesFresh)) continue;
+    const positionsFresh = getFreshWalletCache(`wallet-positions-${address}-200`, POSITIONS_CACHE_TTL);
+    if (analyticsFresh && (!includeTrades || tradesFresh) && (!includePositions || positionsFresh)) continue;
 
-    warmQueue.push({ address, includeTrades });
+    const item = { address, includeTrades, includePositions };
+    if (priority) warmQueue.unshift(item);
+    else warmQueue.push(item);
     queued.push(address);
   }
 
@@ -498,67 +531,87 @@ router.get('/:owner/position/:mint', async (req, res) => {
       return res.json(freshCached.data);
     }
 
-    const SOLANA_TRACKER_API_KEY = process.env.SOLANA_TRACKER_API_KEY;
-    if (!SOLANA_TRACKER_API_KEY) {
-      return res.status(502).json({ success: false, error: 'SOLANA_TRACKER_API_KEY not configured' });
+    if (cached && Date.now() - cached.timestamp < WALLET_STALE_CACHE_MAX) {
+      if (!pendingPositionDetails.has(cacheKey)) {
+        const refresh = fetchAndNormalizePosition(owner, mint, cacheKey)
+          .catch((error) => console.warn(`⚠️ Wallet position refresh failed for ${owner.slice(0, 4)}...: ${error.message}`))
+          .finally(() => pendingPositionDetails.delete(cacheKey));
+        pendingPositionDetails.set(cacheKey, refresh);
+      }
+      return res.json({ ...cached.data, cached: true, stale: true });
     }
 
-    const response = await fetchWithTimeout(
-      `https://data.solanatracker.io/v2/pnl/wallets/${owner}/tokens/${mint}`,
-      { headers: { 'x-api-key': SOLANA_TRACKER_API_KEY, 'Content-Type': 'application/json' } }
-    );
-
-    if (!response.ok) {
-      if (cached) return res.json(cached.data);
-      return res.status(response.status === 404 ? 404 : 502).json({
-        success: false,
-        error: response.status === 404 ? 'No position found for this wallet/token' : 'Failed to fetch position data'
-      });
+    if (pendingPositionDetails.has(cacheKey)) {
+      return res.json(await pendingPositionDetails.get(cacheKey));
     }
-
-    const d = await response.json();
-    const meta = d.meta || {};
-    const volume = d.volume || {};
-    const timing = d.timing || {};
-    const current = d.current || {};
-
-    // Derive per-token entry/exit price from $ volume, then scale to market cap
-    // using the current price:marketCap ratio (supply is constant).
-    const avgEntryPrice = volume.tokensBought ? volume.buyUsd / volume.tokensBought : null;
-    const avgExitPrice = volume.tokensSold ? volume.sellUsd / volume.tokensSold : null;
-    const supply = current.price ? meta.marketCap / current.price : null;
-    const avgEntryMarketCap = supply && avgEntryPrice ? avgEntryPrice * supply : null;
-    const avgExitMarketCap = supply && avgExitPrice ? avgExitPrice * supply : null;
-
-    const data = {
-      success: true,
-      wallet: owner,
-      mint,
-      symbol: meta.symbol || 'Unknown',
-      name: meta.name || meta.symbol || 'Unknown',
-      image: meta.image || null,
-      currentPrice: current.price ?? meta.price ?? null,
-      currentMarketCap: meta.marketCap ?? null,
-      pnl: d.pnl || { realized: 0, unrealized: 0, total: 0 },
-      invested: d.invested ?? 0,
-      proceeds: d.proceeds ?? 0,
-      roi: d.roi ?? 0,
-      avgEntryPrice,
-      avgExitPrice,
-      avgEntryMarketCap,
-      avgExitMarketCap,
-      counts: d.counts || { buys: 0, sells: 0, total: 0 },
-      timing,
-      timestamp: new Date().toISOString()
-    };
-
-    setWalletCache(cacheKey, { data, timestamp: Date.now() });
-    res.json(data);
+    const pending = fetchAndNormalizePosition(owner, mint, cacheKey)
+      .finally(() => pendingPositionDetails.delete(cacheKey));
+    pendingPositionDetails.set(cacheKey, pending);
+    res.json(await pending);
   } catch (error) {
     console.error('❌ Error fetching wallet position:', error.message);
-    res.status(500).json({ success: false, error: 'Failed to fetch wallet position', details: error.message });
+    res.status(error.status || 500).json({ success: false, error: 'Failed to fetch wallet position', details: error.message });
   }
 });
+
+async function fetchAndNormalizePosition(owner, mint, cacheKey) {
+  const SOLANA_TRACKER_API_KEY = process.env.SOLANA_TRACKER_API_KEY;
+  if (!SOLANA_TRACKER_API_KEY) {
+    const error = new Error('SOLANA_TRACKER_API_KEY not configured');
+    error.status = 502;
+    throw error;
+  }
+
+  const response = await fetchWithTimeout(
+    `https://data.solanatracker.io/v2/pnl/wallets/${owner}/tokens/${mint}`,
+    { headers: { 'x-api-key': SOLANA_TRACKER_API_KEY, 'Content-Type': 'application/json' } }
+  );
+
+  if (!response.ok) {
+    const error = new Error(response.status === 404 ? 'No position found for this wallet/token' : 'Failed to fetch position data');
+    error.status = response.status === 404 ? 404 : 502;
+    throw error;
+  }
+
+  const d = await response.json();
+  const data = normalizePositionDetail(owner, { ...d, token: mint });
+  setWalletCache(cacheKey, { data, timestamp: Date.now() });
+  return data;
+}
+
+const normalizePositionDetail = (owner, d) => {
+  const meta = d.meta || {};
+  const volume = d.volume || {};
+  const timing = d.timing || {};
+  const current = d.current || {};
+  const avgEntryPrice = volume.tokensBought ? volume.buyUsd / volume.tokensBought : null;
+  const avgExitPrice = volume.tokensSold ? volume.sellUsd / volume.tokensSold : null;
+  const supply = current.price ? meta.marketCap / current.price : null;
+  const avgEntryMarketCap = supply && avgEntryPrice ? avgEntryPrice * supply : null;
+  const avgExitMarketCap = supply && avgExitPrice ? avgExitPrice * supply : null;
+
+  return {
+    success: true,
+    wallet: owner,
+    mint: d.token,
+    symbol: meta.symbol || 'Unknown',
+    name: meta.name || meta.symbol || 'Unknown',
+    image: meta.image || null,
+    currentPrice: current.price ?? meta.price ?? null,
+    currentMarketCap: meta.marketCap ?? null,
+    pnl: d.pnl || { realized: 0, unrealized: 0, total: 0 },
+    invested: d.invested ?? 0,
+    proceeds: d.proceeds ?? 0,
+    roi: d.roi ?? 0,
+    avgEntryPrice,
+    avgExitPrice,
+    avgEntryMarketCap,
+    avgExitMarketCap,
+    counts: d.counts || { buys: 0, sells: 0, total: 0 },
+    timing,
+    timestamp: new Date().toISOString()
+  };
+};
 
 /**
  * GET /api/wallet/:owner/positions?limit=
@@ -630,8 +683,18 @@ const fetchWalletPositions = async (owner, limit) => {
       throw error;
     }
     const d = await response.json();
-    const positions = (d.positions || []).map(normalizePosition)
+    const rawPositions = d.positions || [];
+    const positions = rawPositions.map(normalizePosition)
       .sort((a, b) => (b.lastTrade || 0) - (a.lastTrade || 0));
+    const positionTimestamp = Date.now();
+    for (const raw of rawPositions.slice(0, 40)) {
+      if (!raw?.token) continue;
+      const detail = normalizePositionDetail(owner, raw);
+      setWalletCache(`wallet-position-${owner}-${raw.token}`, {
+        data: detail,
+        timestamp: positionTimestamp,
+      });
+    }
     const data = {
       success: true,
       wallet: owner,
@@ -642,7 +705,7 @@ const fetchWalletPositions = async (owner, limit) => {
       complete: d.complete !== false,
       timestamp: new Date().toISOString(),
     };
-    setWalletCache(cacheKey, { data, timestamp: Date.now() });
+    setWalletCache(cacheKey, { data, timestamp: positionTimestamp });
     return data;
   };
 

@@ -17,14 +17,23 @@ export const getBannerImage = (coin = {}) => coin.banner || coin.bannerImage || 
   || coin.headerImage || coin.bannerUrl || null;
 
 export const getArtworkCandidates = (...urls) => {
-  const candidates = [];
-  urls.flat().forEach((value) => {
-    const url = normalizeArtworkUrl(value);
-    if (!url || candidates.includes(url)) return;
-    candidates.push(url);
-    if (/^https?:\/\//i.test(url) && !url.startsWith(SOLANA_TRACKER_IMAGE_PROXY)) {
-      candidates.push(`${SOLANA_TRACKER_IMAGE_PROXY}${encodeURIComponent(url)}`);
-    }
-  });
+  const url = urls.flat().map(normalizeArtworkUrl).find(Boolean);
+  if (!url) return [];
+  const candidates = [url];
+  if (/^https?:\/\//i.test(url) && !url.startsWith(SOLANA_TRACKER_IMAGE_PROXY)) {
+    candidates.push(`${SOLANA_TRACKER_IMAGE_PROXY}${encodeURIComponent(url)}`);
+  }
   return candidates;
+};
+
+export const preloadCoinArtwork = (coin = {}) => {
+  const urls = [
+    getArtworkCandidates(getProfileImage(coin))[0],
+    getArtworkCandidates(getBannerImage(coin))[0],
+  ].filter(Boolean);
+  urls.forEach((src) => {
+    const image = new Image();
+    image.decoding = 'async';
+    image.src = src;
+  });
 };

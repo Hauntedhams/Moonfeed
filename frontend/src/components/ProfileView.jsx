@@ -25,6 +25,8 @@ import ProfileCoinTile, { ProfileCoinTileSkeleton } from './ProfileCoinTile';
 import { fetchWalletPositions, shortAgo, buildHistoryItems } from '../utils/walletPositions';
 import { fetchTokenPairInfoBatch } from '../utils/tokenPairInfo';
 import { fetchJsonWithTimeout } from '../config/api';
+import { useTrackedFilters } from '../hooks/useTrackedFilters';
+import TrackedFilterBar from './TrackedFilterBar';
 
 const ProfileView = ({ onTradeClick, onOpenPosition }) => {
   // Use Jupiter Wallet Kit adapter
@@ -87,10 +89,15 @@ const ProfileView = ({ onTradeClick, onOpenPosition }) => {
   const [trackedCoinsCount, setTrackedCoinsCount] = useState(0);
   const [trackedCoins, setTrackedCoins] = useState([]);
   const [trackedTab, setTrackedTab] = useState('wallets'); // 'wallets' | 'coins'
+  const [walletTrackedSort, setWalletTrackedSort] = useState('newest');
+  const [coinTrackedSort, setCoinTrackedSort] = useState('newest');
   const [selectedWallet, setSelectedWallet] = useState(null);
   const [profileTab, setProfileTab] = useState('history');
   const [transactions, setTransactions] = useState([]);
   const [solUsdPrice, setSolUsdPrice] = useState(150);
+  const trackedFilters = useTrackedFilters({ wallets: trackedWallets, coins: trackedCoins });
+  const sortedTrackedWallets = trackedFilters.sortWallets(walletTrackedSort);
+  const sortedTrackedCoins = trackedFilters.sortCoins(coinTrackedSort);
 
   // Keep a live-ish SOL/USD price around for converting filled-order values to USD
   useEffect(() => {
@@ -992,8 +999,11 @@ const ProfileView = ({ onTradeClick, onOpenPosition }) => {
         <WalletSwitcher
           mode={viewingInstant ? 'instant' : 'main'}
           onChange={handleWalletViewChange}
+          onAddWallet={() => openWalletConnect({ addWallet: true })}
+          onSelectExternal={(address) => identity.switchToExternal(address, { onNeedsConnect: openWalletConnect })}
           mainAddress={basePublicKey?.toString() || null}
           instantAddress={instantWallet?.publicKey || null}
+          externalWallets={identity.externalWallets}
         />
 
         <button className="pv-ig-addr-chip" onClick={() => copyToClipboard(publicKey?.toString())} title="Copy full address">
@@ -2153,6 +2163,12 @@ const ProfileView = ({ onTradeClick, onOpenPosition }) => {
               >
                 Coins ({trackedCoins.length})
               </button>
+              <TrackedFilterBar
+                compact
+                type={trackedTab}
+                value={trackedTab === 'wallets' ? walletTrackedSort : coinTrackedSort}
+                onChange={trackedTab === 'wallets' ? setWalletTrackedSort : setCoinTrackedSort}
+              />
             </div>
 
             {trackedTab === 'wallets' && (
@@ -2163,7 +2179,7 @@ const ProfileView = ({ onTradeClick, onOpenPosition }) => {
                 </div>
               ) : (
                 <div className="pv-tracked-scroll">
-                  {trackedWallets.map((wallet) => (
+                  {sortedTrackedWallets.map((wallet) => (
                     <div key={wallet.address} className="pv-tracked-row">
                       <WalletChip
                         address={wallet.address}
@@ -2173,6 +2189,13 @@ const ProfileView = ({ onTradeClick, onOpenPosition }) => {
                       <div className="pv-tracked-row-meta">
                         <span className="pv-tracked-row-label">{resolveWalletDisplayName(wallet.address, wallet.label)}</span>
                         <span className="pv-tracked-row-date">Added {new Date(wallet.addedAt).toLocaleDateString()}</span>
+                        {trackedFilters.walletStats.get(wallet.address) && (
+                          <span className="pv-tracked-row-date">
+                            {Number(trackedFilters.walletStats.get(wallet.address)?.winRate || 0).toFixed(0)}% wins
+                            {' · '}
+                            ${Number(trackedFilters.walletStats.get(wallet.address)?.realizedPnl || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })} PnL
+                          </span>
+                        )}
                       </div>
                       <div className="pv-tracked-row-actions">
                         <button className="pv-tracked-row-btn" onClick={() => setSelectedWallet(wallet.address)} title="View analytics">
@@ -2197,7 +2220,7 @@ const ProfileView = ({ onTradeClick, onOpenPosition }) => {
                 </div>
               ) : (
                 <div className="pv-tracked-scroll">
-                  {trackedCoins.map((c) => (
+                  {sortedTrackedCoins.map((c) => (
                     <div key={c.mintAddress} className="pv-tracked-row">
                       {c.image ? (
                         <img src={c.image} alt={c.symbol} className="pv-tracked-coin-avatar" onError={(e) => { e.target.style.display = 'none'; }} />
@@ -2213,6 +2236,8 @@ const ProfileView = ({ onTradeClick, onOpenPosition }) => {
                           <span className="pv-tracked-row-label">Tracked at ${Number(c.trackedAtPrice) < 0.01 ? Number(c.trackedAtPrice).toFixed(8) : Number(c.trackedAtPrice).toFixed(4)}</span>
                         )}
                         {c.addedAt && <span className="pv-tracked-row-date">Added {new Date(c.addedAt).toLocaleDateString()}</span>}
+                        {Number.isFinite(Number(c.marketCap)) && <span className="pv-tracked-row-date">MC ${Number(c.marketCap).toLocaleString(undefined, { notation: 'compact' })}</span>}
+                        {Number.isFinite(Number(c.volume24h)) && <span className="pv-tracked-row-date">Vol ${Number(c.volume24h).toLocaleString(undefined, { notation: 'compact' })}</span>}
                       </div>
                     </div>
                   ))}

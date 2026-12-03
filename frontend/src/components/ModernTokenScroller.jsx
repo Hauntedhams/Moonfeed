@@ -8,6 +8,9 @@ import { useActiveAccount } from '../hooks/useWalletView';
 import { useTrackedTrades } from '../contexts/TrackedTradesContext';
 import { FOLLOW_WALLETS_FEED, FOLLOW_COINS_FEED, FOLLOWING_FEEDS, buildFollowWalletsFeed, buildFollowCoinsFeed } from '../utils/followingFeeds';
 import { personalizeCoins } from '../utils/feedPersonalization';
+import { prefetchTopTraders } from '../utils/topTraders';
+import { prefetchCoinChart } from '../utils/chartDataCache';
+import { preloadCoinArtwork } from '../utils/coinArtwork';
 import './ModernTokenScroller.css';
 
 const SWIPE_HINT_SEEN_KEY = 'moonfeed_swipe_hint_seen';
@@ -191,6 +194,7 @@ const ModernTokenScroller = ({
   const followFeedPendingRef = useRef(false);
   const isLoadingMoreFeedRef = useRef(false);
   const enrichmentInFlightRef = useRef(new Map());
+  const artworkInFlightRef = useRef(new Set());
   const trackedBuyAppliedRef = useRef(false); // one-shot per feed load: tracked-wallet buys woven in
   const pendingFeedRestoreRef = useRef(false); // restore saved position once after a feed (re)loads
   const lastSavedFeedPosRef = useRef(''); // dedupe localStorage writes
@@ -956,9 +960,43 @@ const ModernTokenScroller = ({
     console.log(`🎨 On-demand enriching ${mintAddresses.length} coin(s)...`);
     
     try {
+      const artworkCoins = [...new Set(mintAddresses)]
+        .map((mintAddress) => coinsRef.current.find((coin) => coin.mintAddress === mintAddress))
+        .filter((coin) => {
+          if (!coin || artworkInFlightRef.current.has(coin.mintAddress)) return false;
+          const enriched = enrichedCoinsRef.current.get(coin.mintAddress);
+          return !enriched || enriched.artworkBatchOnly;
+        });
+      if (artworkCoins.length) {
+        artworkCoins.forEach((coin) => artworkInFlightRef.current.add(coin.mintAddress));
+        fetch(`${API_BASE}/artwork-batch`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ coins: artworkCoins }),
+        })
+          .then((response) => response.ok ? response.json() : null)
+          .then((data) => {
+            if (!data?.success || !data.coins) return;
+            setEnrichedCoins((prev) => {
+              const next = new Map(prev);
+              Object.entries(data.coins).forEach(([mintAddress, artwork]) => {
+                const base = next.get(mintAddress) || coinsRef.current.find((coin) => coin.mintAddress === mintAddress) || {};
+                const merged = { ...base, ...artwork, mintAddress, artworkBatchOnly: true };
+                next.set(mintAddress, merged);
+                preloadCoinArtwork(merged);
+              });
+              enrichedCoinsRef.current = next;
+              return next;
+            });
+          })
+          .catch(() => {})
+          .finally(() => artworkCoins.forEach((coin) => artworkInFlightRef.current.delete(coin.mintAddress)));
+      }
+
       // Enrich each coin using the fast on-demand endpoint
       const enrichmentPromises = [...new Set(mintAddresses)].map((mintAddress) => {
-        if (enrichedCoinsRef.current.has(mintAddress)) return null;
+        const enriched = enrichedCoinsRef.current.get(mintAddress);
+        if (enriched && !enriched.artworkBatchOnly) return null;
 
         const existingRequest = enrichmentInFlightRef.current.get(mintAddress);
         if (existingRequest) return existingRequest;
@@ -2261,6 +2299,35 @@ const ModernTokenScroller = ({
     }, 120);
     return () => clearTimeout(t);
   }, [currentIndex, coins.length]);
+
+  // Top-trader panels are deliberately kept out of the render path on collapsed
+  // cards. Warm their shared data cache once scrolling settles instead, so
+  // opening either the inline section or reel panel is instantaneous.
+  useEffect(() => {
+    if (!coins.length) return undefined;
+    const timer = setTimeout(() => {
+      const ahead = isMobile ? 1 : 3;
+      for (let index = currentIndex; index <= Math.min(coins.length - 1, currentIndex + ahead); index += 1) {
+        const coin = coins[index];
+        const address = coin?.mintAddress || coin?.tokenAddress || coin?.address;
+        if (address) prefetchTopTraders(address);
+      }
+    }, 160);
+    return () => clearTimeout(timer);
+  }, [currentIndex, coins, isMobile]);
+
+  useEffect(() => {
+    if (!coins.length) return undefined;
+    const timer = setTimeout(() => {
+      const ahead = isMobile ? 1 : 2;
+      for (let index = currentIndex; index <= Math.min(coins.length - 1, currentIndex + ahead); index += 1) {
+        const coin = getEnrichedCoin(coins[index]);
+        preloadCoinArtwork(coin);
+        prefetchCoinChart(coin).catch(() => {});
+      }
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [currentIndex, coins, isMobile]);
 
   // Move the chart-mount window to the current card only AFTER scrolling settles.
   // While the user keeps swiping, currentIndex changes rapidly and this timer keeps

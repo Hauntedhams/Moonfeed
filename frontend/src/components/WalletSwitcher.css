@@ -65,6 +65,12 @@
   gap: 2px;
 }
 
+.wallet-switcher-divider {
+  height: 1px;
+  margin: 4px 2px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
 .wallet-switcher-item {
   display: flex;
   align-items: center;
@@ -93,3 +99,19 @@
 }
 
 .wallet-switcher-check { color: #818cf8; font-weight: 800; }
+
+.wallet-switcher-add {
+  color: #a5b4fc;
+}
+
+.wallet-switcher-add-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: 1px solid rgba(165, 180, 252, 0.45);
+  border-radius: 50%;
+  font-size: 16px;
+  line-height: 1;
+}

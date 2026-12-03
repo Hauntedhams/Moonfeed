@@ -9,6 +9,8 @@ import { useAlerts } from '../contexts/AlertsContext';
 import WalletConnectOnboarding from './WalletConnectOnboarding';
 import { AnimalSilhouetteAvatar, gradientForWallet, resolveWalletDisplayName, shortWalletAddress } from '../utils/walletIdentity';
 import { getFullApiUrl, fetchJsonWithTimeout } from '../config/api';
+import { useTrackedFilters } from '../hooks/useTrackedFilters';
+import TrackedFilterBar from './TrackedFilterBar';
 import './TrackedView.css';
 
 const TRACKED_TABS = [
@@ -317,18 +319,16 @@ function TrackedView({
   onTradeClick,
   onWalletClick,
   onCoinSelect,
-  onOpenPosition,
-  onCurrentCoinChange,
 }) {
   const [activeFeed, setActiveFeed] = useState('wallets');
   const [coinSort, setCoinSort] = useState('newest');
   const [walletSort, setWalletSort] = useState('newest');
-  const [showSortMenu, setShowSortMenu] = useState(false);
   const [activityPanel, setActivityPanel] = useState(null);
-  const { trackedWallets, untrackWallet } = useTrackedWallets();
+  const { trackedWallets } = useTrackedWallets();
   const { tradesByMint, tradesLoaded } = useTrackedTrades();
   const { connected: walletConnected } = useWallet();
   const { notifications, markNotificationsRead } = useAlerts();
+  const { sortCoins, sortWalletTrades } = useTrackedFilters({ wallets: trackedWallets, coins: favorites });
 
   // All tracked wallets' trades, newest first — the "recent moves" timeline.
   // Deduped to one card per wallet+mint: the card itself summarizes the whole
@@ -356,41 +356,6 @@ function TrackedView({
     return m;
   }, [trackedWallets]);
 
-  // Live USD prices for the coins in the feed (Dexscreener supports 30 mints per call).
-  const [livePrices, setLivePrices] = useState(new Map());
-  const feedMintsKey = useMemo(
-    () => [...new Set(tradeFeed.map((t) => t.mint))].sort().join(','),
-    [tradeFeed]
-  );
-  useEffect(() => {
-    const mints = feedMintsKey ? feedMintsKey.split(',') : [];
-    if (!mints.length) return undefined;
-    let cancelled = false;
-    (async () => {
-      const prices = new Map();
-      for (let i = 0; i < mints.length; i += 30) {
-        try {
-          const chunk = mints.slice(i, i + 30);
-          const res = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${chunk.join(',')}`);
-          if (!res.ok) continue;
-          const data = await res.json();
-          for (const pair of data.pairs || []) {
-            const mint = pair.baseToken?.address;
-            const price = Number(pair.priceUsd);
-            if (!mint || !(price > 0)) continue;
-            const liq = Number(pair.liquidity?.usd) || 0;
-            const prev = prices.get(mint);
-            if (!prev || liq > prev.liq) prices.set(mint, { price, liq });
-          }
-        } catch (_) { /* keep whatever we have */ }
-      }
-      if (!cancelled) {
-        setLivePrices(new Map([...prices].map(([m, v]) => [m, v.price])));
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [feedMintsKey]);
-
   const handleRemoveCoin = (e, coin) => {
     e.stopPropagation();
     const newFavs = favorites.filter(f =>
@@ -400,78 +365,18 @@ function TrackedView({
   };
 
   // Coins tab ordering — perf sorts use the same price fields CoinPostRow displays.
-  const sortedFavorites = useMemo(() => {
-    const trackedAtOf = (c) => Number(c.savedAt || c.timestamp || c.addedAt) || 0;
-    const perfOf = (c) => {
-      const price = Number(c.price_usd || c.priceUsd || c.price) || 0;
-      const tracked = Number(c.trackedAtPrice) || 0;
-      return price > 0 && tracked > 0 ? (price - tracked) / tracked : null;
-    };
-    const list = [...favorites];
-    if (coinSort === 'oldest') {
-      list.sort((a, b) => trackedAtOf(a) - trackedAtOf(b));
-    } else if (coinSort === 'gainers' || coinSort === 'losers') {
-      const dir = coinSort === 'gainers' ? -1 : 1;
-      list.sort((a, b) => {
-        const pa = perfOf(a);
-        const pb = perfOf(b);
-        if (pa === null && pb === null) return trackedAtOf(b) - trackedAtOf(a);
-        if (pa === null) return 1; // unknown perf sinks to the bottom
-        if (pb === null) return -1;
-        return (pa - pb) * dir;
-      });
-    } else {
-      list.sort((a, b) => trackedAtOf(b) - trackedAtOf(a)); // newest
-    }
-    return list;
-  }, [favorites, coinSort]);
-
-  const COIN_SORTS = [
-    { id: 'newest', label: 'Newest' },
-    { id: 'oldest', label: 'Oldest' },
-    { id: 'gainers', label: 'Top gainers' },
-    { id: 'losers', label: 'Losers' },
-  ];
-
-  const WALLET_SORTS = [
-    { id: 'newest', label: 'Newest' },
-    { id: 'buys', label: 'Buys' },
-    { id: 'sells', label: 'Sells' },
-    { id: 'biggest', label: 'Biggest' },
-    { id: 'gainers', label: 'Top gainers' },
-  ];
-
-  const sortOptions = activeFeed === 'wallets' ? WALLET_SORTS : COIN_SORTS;
+  const sortedFavorites = useMemo(() => sortCoins(coinSort), [coinSort, sortCoins]);
   const activeSort = activeFeed === 'wallets' ? walletSort : coinSort;
 
   const selectSort = (sort) => {
     if (activeFeed === 'wallets') setWalletSort(sort);
     else setCoinSort(sort);
-    setShowSortMenu(false);
   };
 
   // Wallets tab ordering/filtering — "since" uses the live Dexscreener price.
   const visibleTrades = useMemo(() => {
-    const sinceOf = (t) => {
-      const now = livePrices.get(t.mint) || 0;
-      return now > 0 && t.priceUsd > 0 ? (now - t.priceUsd) / t.priceUsd : null;
-    };
-    let list = [...tradeFeed];
-    if (walletSort === 'buys') list = list.filter((t) => t.type !== 'sell');
-    else if (walletSort === 'sells') list = list.filter((t) => t.type === 'sell');
-    else if (walletSort === 'biggest') list.sort((a, b) => (b.usdAmount || 0) - (a.usdAmount || 0));
-    else if (walletSort === 'gainers') {
-      list.sort((a, b) => {
-        const sa = sinceOf(a);
-        const sb = sinceOf(b);
-        if (sa === null && sb === null) return b.time - a.time;
-        if (sa === null) return 1;
-        if (sb === null) return -1;
-        return sb - sa;
-      });
-    }
-    return list;
-  }, [tradeFeed, walletSort, livePrices]);
+    return sortWalletTrades(tradeFeed, walletSort);
+  }, [tradeFeed, walletSort, sortWalletTrades]);
 
   // Horizontal swipe between the Wallets / Coins feeds, page following the finger.
   // The sort bar is a fixed overlay (its own horizontal scroll), so swipes
@@ -512,7 +417,6 @@ function TrackedView({
 
   const selectFeed = (target) => {
     if (target === activeFeed) return;
-    setShowSortMenu(false);
     setActivityPanel(null);
     animateToFeed(target, FEED_ORDER.indexOf(target) > FEED_ORDER.indexOf(activeFeed) ? 1 : -1);
   };
@@ -529,7 +433,6 @@ function TrackedView({
 
   const openActivityPanel = (target) => {
     const unread = notificationsFor(target, true).slice(0, 20);
-    setShowSortMenu(false);
     setActivityPanel({ target, notifications: unread });
     if (unread.length) {
       const unreadIds = new Set(unread.map((notification) => notification.id));
@@ -631,33 +534,7 @@ function TrackedView({
       )}
 
       <div className="tw-filter-control">
-        <button
-          type="button"
-          className={`tw-filter-button${showSortMenu ? ' active' : ''}`}
-          aria-label={`Filter ${activeFeed}`}
-          aria-expanded={showSortMenu}
-          onClick={() => setShowSortMenu((open) => !open)}
-        >
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M4 7h16M7 12h10M10 17h4" />
-          </svg>
-        </button>
-        {showSortMenu && (
-          <div className="tw-filter-menu" role="menu" aria-label={`${activeFeed} filters`}>
-            {sortOptions.map((sort) => (
-              <button
-                key={sort.id}
-                type="button"
-                role="menuitemradio"
-                aria-checked={activeSort === sort.id}
-                className={activeSort === sort.id ? 'active' : ''}
-                onClick={() => selectSort(sort.id)}
-              >
-                {sort.label}
-              </button>
-            ))}
-          </div>
-        )}
+        <TrackedFilterBar type={activeFeed} value={activeSort} onChange={selectSort} compact />
       </div>
 
       <div
@@ -750,4 +627,3 @@ function TrackedView({
 }
 
 export default TrackedView;
-

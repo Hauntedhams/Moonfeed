@@ -37,6 +37,7 @@ import debug from '../utils/debug.js';
 import { rafManager, eventListenerManager, cleanupManager } from '../utils/mobileOptimizations.js';
 import CautionTapeBanner from './CautionTapeBanner';
 import useAutoTranslate from '../hooks/useAutoTranslate';
+import { warmWalletProfiles } from '../utils/walletData';
 
 // Shared across ALL CoinCard instances: a wheel gesture over the action buttons
 // must advance exactly one card, even though every mounted card registers its own
@@ -388,6 +389,17 @@ const CoinCard = memo(({
     wantsFullTxStream || (isCurrentCard && (mountChart ?? isVisible)),
     wantsFullTxStream ? 'full' : 'price'
   );
+
+  useEffect(() => {
+    if (!showLiveTransactions && reelSheet !== 'transactions') return;
+    warmWalletProfiles(
+      transactions
+        .slice(0, 6)
+        .map((transaction) => transaction.wallet || transaction.feePayer)
+        .filter((address) => address && address !== 'Unknown'),
+      { priority: true },
+    ).catch(() => {});
+  }, [transactions, showLiveTransactions, reelSheet]);
 
   // Prefer the live WebSocket stream so the card follows the chart's freshest price.
   const livePrice = liveData?.price;
@@ -2720,6 +2732,16 @@ const CoinCard = memo(({
             </span>
           )}
         </button>
+        {coin.trendingOnX && coin.xTopic && (
+          <div
+            className="x-momentum-badge"
+            title={`${coin.xReason || 'Trending on X'} · Momentum ${coin.xMomentumScore || 0}`}
+          >
+            <span className="x-momentum-mark">𝕏</span>
+            <span>Trending</span>
+            <span className="x-momentum-topic">{coin.xTopic}</span>
+          </div>
+        )}
         
         {/* Banner Text Overlay */}
         <div className="banner-text-overlay">
@@ -2882,6 +2904,8 @@ const CoinCard = memo(({
                           key={profileSrc}
                           src={profileSrc}
                           alt={coin.name || 'Token logo'}
+                          loading={isActiveCard ? 'eager' : 'lazy'}
+                          fetchPriority={isActiveCard ? 'high' : 'auto'}
                           decoding="async"
                           style={{ opacity: profileLoaded ? 1 : 0 }}
                           onLoad={() => setProfileLoaded(true)}

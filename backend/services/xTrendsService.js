@@ -558,4 +558,11 @@ function prewarm() {
     .finally(() => { refreshPromise = null; });
 }
 
-module.exports = { setCoinPoolGetter, getTrends, isEnabled, prewarm };
+function getMomentumSnapshot() {
+  return {
+    trends: cache.trends || [],
+    updatedAt: cache.updatedAt || 0,
+  };
+}
+
+module.exports = { setCoinPoolGetter, getTrends, getMomentumSnapshot, isEnabled, prewarm };

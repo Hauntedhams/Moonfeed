@@ -1592,8 +1592,11 @@ const OrdersView = ({ onCoinClick, onTradeClick }) => {
           <WalletSwitcher
             mode={viewingInstant ? 'instant' : 'main'}
             onChange={handleWalletViewChange}
+            onAddWallet={() => openWalletConnect({ addWallet: true })}
+            onSelectExternal={(address) => identity.switchToExternal(address, { onNeedsConnect: openWalletConnect })}
             mainAddress={basePublicKey?.toString() || null}
             instantAddress={instantWallet?.publicKey || null}
+            externalWallets={identity.externalWallets}
           />
           <div className="orders-filter">
             <button

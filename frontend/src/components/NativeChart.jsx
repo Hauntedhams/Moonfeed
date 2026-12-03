@@ -4,6 +4,8 @@ import { useDarkMode } from '../contexts/DarkModeContext';
 import { API_CONFIG } from '../config/api';
 import { includeTradeLevels } from '../utils/chartPriceRange';
 import { TIMEFRAMES, DEFAULT_TF_INDEX, tfSeconds, tfIndexForEntryTime } from '../utils/chartTimeframes';
+import { fetchChartJson } from '../utils/chartDataCache';
+import { fetchWalletPosition } from '../utils/walletData';
 import { defaultLogicalRange, MIN_FRAMEABLE_WIDTH_PX } from '../utils/chartFraming';
 import { AnimalSilhouetteAvatar, gradientForWallet } from '../utils/walletIdentity';
 import './NativeChart.css';
@@ -37,16 +39,6 @@ function hashString(str) {
 
 function resolvePool(coin) {
   return coin?.pairAddress || coin?.poolAddress || coin?.ammAccount || null;
-}
-
-// Plain fetch() has no default timeout — on a flaky mobile connection a stalled
-// request can hang indefinitely, leaving the chart stuck on its loading spinner
-// forever instead of surfacing an error. Abort after timeoutMs so callers always
-// reach a terminal state.
-function fetchWithTimeout(url, timeoutMs = 10000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  return fetch(url, { signal: controller.signal }).finally(() => clearTimeout(timer));
 }
 
 // Gentle accelerate-then-decelerate curve — reads as a calm drift rather than a snap.
@@ -133,8 +125,7 @@ function useLitePosition(wallet, mint, enabled = true) {
     if (!enabled || !wallet || !mint) { setStats(null); return undefined; }
     let alive = true;
     setStats({ loading: true });
-    fetchWithTimeout(`${API_CONFIG.BASE_URL}/api/wallet/${wallet}/position/${mint}`, 9000)
-      .then((r) => (r.ok ? r.json() : null))
+    fetchWalletPosition(wallet, mint)
       .then((d) => {
         if (!alive) return;
         if (!d?.success) { setStats({ error: true }); return; }
@@ -503,8 +494,8 @@ const NativeChart = ({
     let cancelled = false;
     setPool(null);
     setPoolResolved(false);
-    fetchWithTimeout(`${API_CONFIG.BASE_URL}/api/resolve-pool/${mint}`)
-      .then((r) => r.json())
+    fetchChartJson(`${API_CONFIG.BASE_URL}/api/resolve-pool/${mint}`, { freshTtl: 60 * 60 * 1000, timeoutMs: 5000 })
+      .then(({ data }) => data)
       .then((d) => {
         if (!cancelled) {
           if (d?.poolAddress) setPool(d.poolAddress);
@@ -1124,21 +1115,18 @@ const NativeChart = ({
     for (const delay of RETRY_DELAYS_MS) {
       if (delay) await new Promise((r) => setTimeout(r, delay));
       try {
-        const res = await fetchWithTimeout(`${API_CONFIG.BASE_URL}/api/chart-data/${mint}?timeframe=${tf.label}`);
-        if (res.ok) {
-          const json = await res.json();
-          points = json?.data || [];
-          hadError = false;
-          if (points.length > 0) break; // got data — done
-        } else if (res.status === 404) {
+        const result = await fetchChartJson(`${API_CONFIG.BASE_URL}/api/chart-data/${mint}?timeframe=${tf.label}`);
+        points = result.data?.data || [];
+        hadError = false;
+        if (points.length > 0) break; // got data — done
+      } catch (e) {
+        if (e.status === 404) {
           points = []; hadError = false; // endpoint says no data
-        } else if (res.status === 503) {
+        } else if (e.status === 503) {
           hadError = true; break; // upstream rate-limited — retrying won't help
         } else {
           hadError = true;
         }
-      } catch (e) {
-        hadError = true;
       }
     }
     if (!chartRef.current) return;
@@ -1175,10 +1163,8 @@ const NativeChart = ({
   const load = useCallback(async () => {
     if (!chartRef.current || !poolResolved) return;
     const tf = TIMEFRAMES[tfIndex];
-    // Order mode swaps timeframes as the target moves — keep the old candles on
-    // screen and glide to the new data instead of flashing a loading spinner.
-    const soft = focusOneMinuteRef.current && !!pool
-      && seriesTypeRef.current === 'candles' && !!lastCandleRef.current;
+    // Keep the established series visible during timeframe refreshes.
+    const soft = dataLengthRef.current > 0;
     if (!soft) {
       setStatus('loading');
       lastCandleRef.current = null; // block live folding until fresh data lands
@@ -1197,10 +1183,8 @@ const NativeChart = ({
       for (const delay of RETRY_DELAYS_MS) {
         if (delay) await new Promise((r) => setTimeout(r, delay));
         try {
-          const res = await fetchWithTimeout(url);
-          if (!res.ok) { hadError = true; continue; } // transient — retry
-          const json = await res.json();
-          list = json?.data?.attributes?.ohlcv_list || [];
+          const result = await fetchChartJson(url);
+          list = result.data?.data?.attributes?.ohlcv_list || [];
           hadError = false;
           break;
         } catch (e) {

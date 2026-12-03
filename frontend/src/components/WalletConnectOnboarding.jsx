@@ -17,14 +17,17 @@ export const WalletConnectOnboardingProvider = ({ children }) => {
   const { setShowModal } = useUnifiedWalletContext();
   const wallet = useJupiterWallet();
   const [open, setOpen] = useState(false);
+  const [addingWallet, setAddingWallet] = useState(false);
   const [pendingWallet, setPendingWallet] = useState(null);
   const onDismissRef = React.useRef(null);
-  const openWalletConnect = useCallback(({ onDismiss } = {}) => {
+  const openWalletConnect = useCallback(({ onDismiss, addWallet = false } = {}) => {
     onDismissRef.current = onDismiss || null;
+    setAddingWallet(addWallet);
     setOpen(true);
   }, []);
   const closeWalletConnect = useCallback(() => {
     setOpen(false);
+    setAddingWallet(false);
     const onDismiss = onDismissRef.current;
     onDismissRef.current = null;
     onDismiss?.();
@@ -37,33 +40,36 @@ export const WalletConnectOnboardingProvider = ({ children }) => {
       wallet.connect().catch(() => {});
       setPendingWallet(null);
     }
-  }, [pendingWallet, wallet.wallet, wallet.connected, wallet.connecting]);
+  }, [pendingWallet, wallet.wallet, wallet.connected, wallet.connecting, wallet]);
 
   useEffect(() => {
     if (wallet.connected) setOpen(false);
   }, [wallet.connected]);
 
-  const selectWallet = (name) => {
+  const selectWallet = async (name) => {
     try {
-      if (wallet.wallet?.adapter?.name === name) {
-        wallet.connect().catch(() => {});
-      } else {
-        wallet.select(name);
-        setPendingWallet(name);
-      }
-    } catch (_) {}
+      if (addingWallet && wallet.connected) await wallet.disconnect();
+      setPendingWallet(name);
+      if (wallet.wallet?.adapter?.name !== name) wallet.select(name);
+    } catch {
+      setPendingWallet(null);
+    }
   };
 
   return (
     <WalletConnectOnboardingContext.Provider value={onboardingContext}>
       {children}
-      {open && !wallet.connected && (
+      {open && (
         <div className="wallet-onboarding-overlay" onClick={closeWalletConnect}>
           <div className="wallet-onboarding-modal" onClick={(e) => e.stopPropagation()}>
             <div className="mf-onboarding">
               <button className="mf-onboarding-close" onClick={closeWalletConnect} aria-label="Close">✕</button>
-              <h2 className="mf-onboarding-title">How to use Moonfeed</h2>
-              <p className="mf-onboarding-subtitle">Connect a hot wallet to start trading in three simple steps.</p>
+              <h2 className="mf-onboarding-title">{addingWallet ? 'Add another wallet' : 'How to use Moonfeed'}</h2>
+              <p className="mf-onboarding-subtitle">
+                {addingWallet
+                  ? 'Choose a provider, then select the account you want to save in that wallet.'
+                  : 'Connect a hot wallet to start trading in three simple steps.'}
+              </p>
 
               <div className="mf-flow">
                 <div className="mf-flow-step">

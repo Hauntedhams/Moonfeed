@@ -3,6 +3,7 @@ import { getFullApiUrl, fetchJsonWithTimeout } from '../config/api';
 import NativeChart from './NativeChart';
 import { useTrackedWallets } from '../contexts/TrackedWalletsContext';
 import { AnimalSilhouetteAvatar, gradientForWallet, resolveWalletDisplayName, shortWalletAddress } from '../utils/walletIdentity';
+import { fetchWalletPosition, getWalletPositionSnapshot, warmWalletProfiles } from '../utils/walletData';
 import './PositionDetailView.css';
 
 const formatCurrency = (amount) => {
@@ -71,8 +72,7 @@ const tfIndexForHold = (secs) => {
  *    chart stays in scroll-passthrough mode so the feed scrolls natively).
  */
 function PositionCard({ walletAddress, mint, profileHint = {}, embedded = false, onOpenProfile, onMimicTrade, onCoinClick }) {
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState(() => getWalletPositionSnapshot(walletAddress, mint));
   const [error, setError] = useState(null);
   const [chartPrice, setChartPrice] = useState(null);
   const [tokenBanner, setTokenBanner] = useState(profileHint?.tokenBanner || profileHint?.banner || profileHint?.tokenImage || null);
@@ -115,16 +115,15 @@ function PositionCard({ walletAddress, mint, profileHint = {}, embedded = false,
   useEffect(() => {
     if (!walletAddress || !mint) return;
     let cancelled = false;
-    setLoading(true);
+    setData(getWalletPositionSnapshot(walletAddress, mint));
     setError(null);
-    setData(null);
     setChartPrice(null);
     setChartFocusTime(null);
     setZoomedPin(null);
-    fetchJsonWithTimeout(getFullApiUrl(`/api/wallet/${walletAddress}/position/${mint}`))
+    warmWalletProfiles([walletAddress], { priority: true }).catch(() => {});
+    fetchWalletPosition(walletAddress, mint)
       .then((d) => { if (!cancelled) setData(d); })
-      .catch((e) => { if (!cancelled) setError(e.message); })
-      .finally(() => { if (!cancelled) setLoading(false); });
+      .catch((e) => { if (!cancelled) setError(e.message); });
     return () => { cancelled = true; };
   }, [walletAddress, mint]);
 

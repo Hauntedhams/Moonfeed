@@ -19,7 +19,15 @@ const WalletIcon = () => (
   </svg>
 );
 
-const WalletSwitcher = ({ mode, onChange, mainAddress, instantAddress }) => {
+const WalletSwitcher = ({
+  mode,
+  onChange,
+  onAddWallet,
+  onSelectExternal,
+  mainAddress,
+  instantAddress,
+  externalWallets = [],
+}) => {
   const [open, setOpen] = useState(false);
   const rootRef = useRef(null);
 
@@ -32,13 +40,10 @@ const WalletSwitcher = ({ mode, onChange, mainAddress, instantAddress }) => {
     return () => document.removeEventListener('pointerdown', onOutside);
   }, [open]);
 
-  if (!instantAddress) return null; // nothing to switch until a trading wallet exists
-
   const viewingInstant = mode === 'instant';
-  const options = [
-    { id: 'main', label: 'Main wallet', address: mainAddress, Icon: WalletIcon, disabled: !mainAddress },
-    { id: 'instant', label: 'Trading wallet', address: instantAddress, Icon: BoltIcon },
-  ];
+  const activeAddress = viewingInstant ? instantAddress : mainAddress;
+  const savedExternal = externalWallets.filter((wallet) => wallet.address !== mainAddress);
+  const activeLabel = viewingInstant ? 'Trading wallet' : 'Main wallet';
 
   return (
     <div className="wallet-switcher" ref={rootRef}>
@@ -47,8 +52,8 @@ const WalletSwitcher = ({ mode, onChange, mainAddress, instantAddress }) => {
           {viewingInstant ? <BoltIcon /> : <WalletIcon />}
         </span>
         <span className="wallet-switcher-label">
-          {viewingInstant ? 'Trading wallet' : 'Main wallet'}
-          <span className="wallet-switcher-addr">{shortAddr(viewingInstant ? instantAddress : mainAddress)}</span>
+          {activeLabel}
+          <span className="wallet-switcher-addr">{activeAddress ? shortAddr(activeAddress) : 'Connect wallet'}</span>
         </span>
         <svg className={`wallet-switcher-chevron${open ? ' open' : ''}`} width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
           <path d="M6 9l6 6 6-6" strokeLinecap="round" strokeLinejoin="round" />
@@ -56,24 +61,61 @@ const WalletSwitcher = ({ mode, onChange, mainAddress, instantAddress }) => {
       </button>
       {open && (
         <div className="wallet-switcher-menu" role="menu">
-          {options.map((opt) => (
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={mode === 'main'}
+            className={`wallet-switcher-item${mode === 'main' ? ' active' : ''}`}
+            onClick={() => { onChange('main'); setOpen(false); }}
+          >
+            <span className="wallet-switcher-icon"><WalletIcon /></span>
+            <span className="wallet-switcher-item-text">
+              Main wallet
+              <span className="wallet-switcher-addr">{mainAddress ? shortAddr(mainAddress) : 'Not connected'}</span>
+            </span>
+            {mode === 'main' && <span className="wallet-switcher-check">✓</span>}
+          </button>
+          {savedExternal.map((wallet) => (
             <button
-              key={opt.id}
+              key={wallet.address}
               type="button"
-              role="menuitemradio"
-              aria-checked={mode === opt.id}
-              className={`wallet-switcher-item${mode === opt.id ? ' active' : ''}`}
-              disabled={opt.disabled}
-              onClick={() => { onChange(opt.id); setOpen(false); }}
+              role="menuitem"
+              className="wallet-switcher-item wallet-switcher-item--saved"
+              onClick={() => { onSelectExternal?.(wallet.address); setOpen(false); }}
             >
-              <span className={`wallet-switcher-icon${opt.id === 'instant' ? ' bolt' : ''}`}><opt.Icon /></span>
+              <span className="wallet-switcher-icon"><WalletIcon /></span>
               <span className="wallet-switcher-item-text">
-                {opt.label}
-                <span className="wallet-switcher-addr">{opt.disabled ? 'Not connected' : shortAddr(opt.address)}</span>
+                {wallet.walletName}
+                <span className="wallet-switcher-addr">{shortAddr(wallet.address)} · Reconnect</span>
               </span>
-              {mode === opt.id && <span className="wallet-switcher-check">✓</span>}
             </button>
           ))}
+          {instantAddress && (
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={mode === 'instant'}
+              className={`wallet-switcher-item${mode === 'instant' ? ' active' : ''}`}
+              onClick={() => { onChange('instant'); setOpen(false); }}
+            >
+              <span className="wallet-switcher-icon bolt"><BoltIcon /></span>
+              <span className="wallet-switcher-item-text">
+                Trading wallet
+                <span className="wallet-switcher-addr">{shortAddr(instantAddress)}</span>
+              </span>
+              {mode === 'instant' && <span className="wallet-switcher-check">✓</span>}
+            </button>
+          )}
+          <div className="wallet-switcher-divider" />
+          <button
+            type="button"
+            role="menuitem"
+            className="wallet-switcher-item wallet-switcher-add"
+            onClick={() => { setOpen(false); onAddWallet?.(); }}
+          >
+            <span className="wallet-switcher-add-icon">+</span>
+            Add wallet
+          </button>
         </div>
       )}
     </div>

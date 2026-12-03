@@ -2,8 +2,9 @@
 // the ⚡ button on a coin card. Setup (create/import key), fund, presets
 // (buy size / slippage / auto-sell), one-tap buy, percentage sells, export,
 // withdraw. Sits alongside the existing Jupiter Plugin modal, not replacing it.
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
+import QRCode from 'qrcode';
 import {
   loadTradingWallet, createTradingWallet, importTradingWallet,
   getPresets, savePresets,
@@ -41,10 +42,13 @@ const InstantTradePanel = ({ coin, onClose, connectedWallet, embedded = false })
   const [limits, setLimits] = useState(null); // { buyOverheadSol, sellOverheadSol, maxBuySol, exact }
   const [busy, setBusy] = useState(null); // 'buy' | 'sell25' | ... | 'withdraw' | 'create'
   const [result, setResult] = useState(null); // { ok, text, signature }
-  const [view, setView] = useState('main'); // 'main' | 'import' | 'export' | 'withdraw'
+  const [view, setView] = useState('main'); // 'main' | 'import' | 'export' | 'assets'
   const [importValue, setImportValue] = useState('');
   const [withdrawDest, setWithdrawDest] = useState(connectedWallet || '');
   const [withdrawAmount, setWithdrawAmount] = useState(''); // '' = sweep everything
+  const [assetMint, setAssetMint] = useState('SOL');
+  const [assetAction, setAssetAction] = useState('deposit'); // 'deposit' | 'withdraw'
+  const [depositQr, setDepositQr] = useState('');
   const [walletTokens, setWalletTokens] = useState(null); // null = loading, [] = none
   const [copied, setCopied] = useState(false);
   const [solUsd, setSolUsd] = useState(0);
@@ -65,6 +69,18 @@ const InstantTradePanel = ({ coin, onClose, connectedWallet, embedded = false })
       setConfirmReveal(false);
     }
   }, [view]);
+
+  useEffect(() => {
+    if (view !== 'assets' || assetAction !== 'deposit' || !wallet?.publicKey) return;
+    let alive = true;
+    const params = assetMint === 'SOL' ? '' : `?spl-token=${encodeURIComponent(assetMint)}`;
+    QRCode.toDataURL(`solana:${wallet.publicKey}${params}`, {
+      width: 220,
+      margin: 1,
+      color: { dark: '#111827', light: '#ffffff' },
+    }).then((url) => { if (alive) setDepositQr(url); }).catch(() => { if (alive) setDepositQr(''); });
+    return () => { alive = false; };
+  }, [view, assetAction, wallet, assetMint]);
 
   useEffect(() => {
     const hideSecret = () => {
@@ -135,7 +151,7 @@ const InstantTradePanel = ({ coin, onClose, connectedWallet, embedded = false })
   }, []);
 
   useEffect(() => {
-    if (view === 'withdraw' && wallet) loadWalletTokens();
+    if (view === 'assets' && wallet) loadWalletTokens();
   }, [view, wallet, loadWalletTokens]);
 
   const updatePresets = (partial) => {
@@ -216,8 +232,8 @@ const InstantTradePanel = ({ coin, onClose, connectedWallet, embedded = false })
       ? `Withdrew ${fmtSol(out.solWithdrawn)} SOL`
       : `Withdraw of ${fmtSol(out.solWithdrawn)} SOL submitted — confirming…`));
 
-  const handleWithdrawToken = (token) => runAction(`wtoken-${token.mint}`, async () => {
-    const out = await withdrawToken(token.mint, withdrawDest);
+  const handleWithdrawToken = (token, amountRaw = null) => runAction(`wtoken-${token.mint}`, async () => {
+    const out = await withdrawToken(token.mint, withdrawDest, amountRaw);
     loadWalletTokens();
     refreshBalances();
     return out;
@@ -235,6 +251,52 @@ const InstantTradePanel = ({ coin, onClose, connectedWallet, embedded = false })
   const maxBuySol = limits?.maxBuySol ?? Math.max(0, Math.floor((balances.sol - SWAP_FEE_OVERHEAD_SOL) * 1e4) / 1e4);
   const canBuy = wallet && balances.sol >= Number(presets.buySol) + buyOverheadSol && !busy;
   const buyShortfall = wallet && !busy && Number(presets.buySol) > 0 && balances.sol < Number(presets.buySol) + buyOverheadSol;
+  const assets = useMemo(() => [
+    { mint: 'SOL', symbol: 'SOL', amount: balances.sol, amountRaw: BigInt(Math.round(Math.max(0, balances.sol) * 1e9)).toString(), decimals: 9 },
+    ...(walletTokens || []),
+  ], [balances.sol, walletTokens]);
+  const selectedAsset = assets.find((asset) => asset.mint === assetMint) || assets[0];
+
+  const amountToRaw = (amount, decimals) => {
+    const [whole = '0', fraction = ''] = String(amount).trim().split('.');
+    if (!/^\d+$/.test(whole) || (fraction && !/^\d+$/.test(fraction))) return null;
+    const padded = `${fraction}000000000000000000`.slice(0, decimals);
+    try {
+      return (BigInt(whole) * (10n ** BigInt(decimals))) + BigInt(padded || '0');
+    } catch {
+      return null;
+    }
+  };
+
+  const setPercentageAmount = (percentage) => {
+    if (!selectedAsset) return;
+    if (selectedAsset.mint === 'SOL' && percentage === 100) {
+      setWithdrawAmount('');
+      return;
+    }
+    const raw = BigInt(selectedAsset.amountRaw || '0');
+    const nextRaw = percentage === 100 ? raw : (raw * BigInt(percentage)) / 100n;
+    const factor = 10n ** BigInt(selectedAsset.decimals);
+    const whole = nextRaw / factor;
+    const fraction = (nextRaw % factor).toString().padStart(selectedAsset.decimals, '0').replace(/0+$/, '');
+    setWithdrawAmount(fraction ? `${whole}.${fraction}` : whole.toString());
+  };
+
+  const handleSelectedWithdraw = () => {
+    if (!selectedAsset || assetAction !== 'withdraw') return;
+    if (selectedAsset.mint === 'SOL') {
+      handleWithdraw();
+      return;
+    }
+    const raw = withdrawAmount.trim()
+      ? amountToRaw(withdrawAmount, selectedAsset.decimals)
+      : BigInt(selectedAsset.amountRaw || '0');
+    if (raw == null || raw <= 0n) {
+      setResult({ ok: false, text: 'Enter a valid amount' });
+      return;
+    }
+    handleWithdrawToken(selectedAsset, raw.toString());
+  };
 
   const content = (
     <div className={embedded ? 'itp-embedded-host' : 'itp-backdrop'} onClick={embedded ? undefined : onClose}>
@@ -336,61 +398,79 @@ const InstantTradePanel = ({ coin, onClose, connectedWallet, embedded = false })
             )}
             <button type="button" className="itp-btn itp-btn--ghost" onClick={() => setView('main')}>Done</button>
           </div>
-        ) : view === 'withdraw' ? (
+        ) : view === 'assets' ? (
           <div className="itp-setup">
-            <p className="itp-copy">Withdraw from the trading wallet to:</p>
-            <input
-              className="itp-import-input itp-import-input--single"
-              value={withdrawDest}
-              onChange={(e) => setWithdrawDest(e.target.value)}
-              placeholder="Destination wallet address"
-              autoCorrect="off" autoCapitalize="off" spellCheck={false}
-            />
-            <div className="itp-preset-row">
-              <span className="itp-preset-label">Amount (SOL)</span>
-              <input
-                className="itp-preset-input"
-                inputMode="decimal"
-                value={withdrawAmount}
-                onChange={(e) => setWithdrawAmount(e.target.value)}
-                placeholder={`All (${fmtSol(balances.sol)})`}
-              />
+            <div className="itp-asset-heading">
+              <strong>Wallet assets</strong>
+              <button type="button" className="itp-chip" onClick={() => { loadWalletTokens(); refreshBalances(); }}>Refresh</button>
             </div>
-            <p className="itp-copy itp-withdraw-tokens-hint">
-              Leave blank to send everything (network fee ~0.000005 SOL comes out of the balance).
-              A partial withdraw must leave at least ~{fmtSol(limits?.rentMinSol || 0.001)} SOL behind for rent.
-            </p>
-            <button type="button" className="itp-btn itp-btn--primary" disabled={!withdrawDest.trim() || busy || !(balances.sol > 0)} onClick={handleWithdraw}>
-              {busy === 'withdraw'
-                ? 'Withdrawing…'
-                : withdrawAmount.trim()
-                  ? `Withdraw ${withdrawAmount.trim()} SOL`
-                  : `Withdraw all ${fmtSol(balances.sol)} SOL`}
-            </button>
             {walletTokens === null ? (
               <p className="itp-copy itp-withdraw-tokens-hint">Checking for coins in this wallet…</p>
-            ) : walletTokens.length > 0 ? (
-              <>
-                <p className="itp-copy itp-withdraw-tokens-hint">Coins in this wallet:</p>
-                {walletTokens.map((token) => (
-                  <div className="itp-withdraw-token-row" key={token.mint}>
-                    <span className="itp-withdraw-token-info">
-                      <span className="itp-withdraw-token-symbol">{token.symbol || `${token.mint.slice(0, 4)}…${token.mint.slice(-4)}`}</span>
-                      <span className="itp-withdraw-token-amount">{fmtTokens(token.amount)}</span>
-                    </span>
-                    <button
-                      type="button"
-                      className="itp-btn itp-btn--ghost itp-withdraw-token-btn"
-                      disabled={!withdrawDest.trim() || !!busy}
-                      onClick={() => handleWithdrawToken(token)}
-                    >
-                      {busy === `wtoken-${token.mint}` ? 'Sending…' : 'Withdraw'}
-                    </button>
-                  </div>
+            ) : (
+              <select className="itp-asset-select" value={selectedAsset?.mint || 'SOL'} onChange={(e) => { setAssetMint(e.target.value); setWithdrawAmount(''); }}>
+                {assets.map((asset) => (
+                  <option key={asset.mint} value={asset.mint}>
+                    {asset.symbol || `${asset.mint.slice(0, 4)}…${asset.mint.slice(-4)}`} · {fmtTokens(asset.amount)}
+                  </option>
                 ))}
+              </select>
+            )}
+            <div className="itp-asset-tabs">
+              <button type="button" className={assetAction === 'deposit' ? 'active' : ''} onClick={() => setAssetAction('deposit')}>Deposit</button>
+              <button type="button" className={assetAction === 'withdraw' ? 'active' : ''} onClick={() => setAssetAction('withdraw')}>Withdraw</button>
+            </div>
+            {assetAction === 'deposit' ? (
+              <div className="itp-deposit-card">
+                {depositQr && <img className="itp-deposit-qr" src={depositQr} alt={`Deposit ${selectedAsset?.symbol || 'asset'} QR code`} />}
+                <span className="itp-copy">Send only {selectedAsset?.symbol || 'this asset'} on Solana to:</span>
+                <button type="button" className="itp-deposit-address" onClick={copyAddress}>
+                  {wallet.publicKey} <span>{copied ? 'Copied ✓' : 'Copy'}</span>
+                </button>
+                <span className="itp-fineprint">Deposits become available after network confirmation.</span>
+              </div>
+            ) : (
+              <>
+                <label className="itp-preset-label">Destination</label>
+                <input
+                  className="itp-import-input itp-import-input--single"
+                  value={withdrawDest}
+                  onChange={(e) => setWithdrawDest(e.target.value)}
+                  placeholder="Destination wallet address"
+                  autoCorrect="off" autoCapitalize="off" spellCheck={false}
+                />
+                <div className="itp-preset-row">
+                  <span className="itp-preset-label">Amount ({selectedAsset?.symbol || 'asset'})</span>
+                  <input
+                    className="itp-preset-input"
+                    type="number"
+                    min="0"
+                    step="any"
+                    value={withdrawAmount}
+                    onChange={(e) => setWithdrawAmount(e.target.value)}
+                    placeholder={`All (${fmtTokens(selectedAsset?.amount || 0)})`}
+                  />
+                </div>
+                <div className="itp-chip-row itp-asset-percentages">
+                  {[25, 50, 75, 100].map((pct) => (
+                    <button key={pct} type="button" className="itp-chip" onClick={() => setPercentageAmount(pct)}>{pct}%</button>
+                  ))}
+                </div>
+                {selectedAsset?.mint === 'SOL' && (
+                  <p className="itp-copy itp-withdraw-tokens-hint">
+                    Partial withdrawals leave the rent/fee reserve. Available: {fmtSol(balances.sol)} SOL.
+                  </p>
+                )}
+                <button
+                  type="button"
+                  className="itp-btn itp-btn--primary"
+                  disabled={!withdrawDest.trim() || !!busy || !(Number(selectedAsset?.amount) > 0)}
+                  onClick={handleSelectedWithdraw}
+                >
+                  {busy ? 'Withdrawing…' : `Withdraw ${withdrawAmount || 'all'} ${selectedAsset?.symbol || ''}`}
+                </button>
               </>
-            ) : null}
-            {result && view === 'withdraw' && (
+            )}
+            {result && view === 'assets' && (
               <div className={`itp-result ${result.ok ? 'itp-result--ok' : 'itp-result--err'}`}>
                 {result.text}
                 {result.signature && (
@@ -652,7 +732,7 @@ const InstantTradePanel = ({ coin, onClose, connectedWallet, embedded = false })
 
             <div className="itp-footer-actions">
               <button type="button" className="itp-link" onClick={() => setView('export')}>Export key</button>
-              <button type="button" className="itp-link" onClick={() => { setWithdrawDest(connectedWallet || ''); setWithdrawAmount(''); setView('withdraw'); }}>Withdraw</button>
+              <button type="button" className="itp-link" onClick={() => { setWithdrawDest(connectedWallet || ''); setWithdrawAmount(''); setView('assets'); }}>Assets / Deposit</button>
               <button type="button" className="itp-link" onClick={refreshBalances}>Refresh</button>
             </div>
           </>
