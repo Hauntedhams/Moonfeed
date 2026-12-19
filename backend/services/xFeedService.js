@@ -1,17 +1,17 @@
 // Live X feed: polls a curated list of meme-coin-moving accounts through
-// twitterapi.io (pay-per-call, ~$0.00015/call) and pairs every tweet with the
+// the configured search reader and pairs every tweet with the
 // pump.fun coins that launched right after it — ranked so the coin that links
 // back to the tweet / was launched first sits on top.
 //
-// Cost model (twitterapi.io): every search call costs max(1, tweetsReturned)
-// × $0.00015. Cost therefore scales with poll frequency, so tier-1 accounts are
+// Searches are billed before local filtering and deduplication. Tier-1 accounts are
 // polled fast ONLY while someone has the X Tracker open; otherwise the poller
 // idles down. A daily budget cap slows everything further if ever exceeded.
 //
-// Env: TWITTERAPI_IO_KEY (required — no-op without it)
+// Env: X_FEED_BLIPBIRD_KEY (opt in to paid search at $0.30/1k returned posts)
+//      TWITTERAPI_IO_KEY (legacy only; TwitterAPI.io has shut down)
 //      X_FEED_FAST_SECONDS (tier-1 interval while viewers are connected, default 8)
 //      X_FEED_IDLE_SECONDS (tier-1 interval with nobody watching, default 45)
-//      X_FEED_DAILY_BUDGET_USD (default 1.5 ≈ $45/mo hard ceiling)
+//      X_FEED_DAILY_BUDGET_USD (default 1.5, slows polling, not a hard cap)
 //      X_FEED_EXTRA_ACCOUNTS (see config/xFeedAccounts.js)
 
 const mongoose = require('mongoose');
@@ -19,9 +19,7 @@ const { getTrackedAccounts } = require('../config/xFeedAccounts');
 const pumpLaunchStream = require('./pumpLaunchStream');
 const { getSolUsdPrice } = require('../utils/solPrice');
 
-const API_KEY = process.env.TWITTERAPI_IO_KEY || '';
-const SEARCH_URL = 'https://api.twitterapi.io/twitter/tweet/advanced_search';
-const COST_PER_UNIT_USD = 0.00015;
+const reader = require('./xFeedReader')(process.env);
 
 const envSeconds = (name, fallback, min) => Math.max(min, Number(process.env[name]) || fallback);
 const INTERVALS = {
@@ -58,12 +56,12 @@ let started = false;
 let spend = { day: '', usd: 0, calls: 0, tweets: 0 };
 
 function isEnabled() {
-  return Boolean(API_KEY);
+  return Boolean(reader);
 }
 
 // ── Budget ───────────────────────────────────────────────────────────────────
 
-function recordSpend(tweetCount) {
+function recordSpend(tweetCount, costUsd) {
   const day = new Date().toISOString().slice(0, 10);
   if (spend.day !== day) {
     if (spend.day) console.log(`🐦 [x-feed] ${spend.day} spend ~$${spend.usd.toFixed(3)} (${spend.calls} calls, ${spend.tweets} tweets)`);
@@ -71,7 +69,7 @@ function recordSpend(tweetCount) {
   }
   spend.calls += 1;
   spend.tweets += tweetCount;
-  spend.usd += Math.max(1, tweetCount) * COST_PER_UNIT_USD;
+  spend.usd += costUsd;
 }
 
 function intervalMsFor(tier) {
@@ -422,25 +420,9 @@ function buildGroups() {
 }
 
 async function searchPage(query, cursor) {
-  const params = new URLSearchParams({ query, queryType: 'Latest' });
-  if (cursor) params.set('cursor', cursor);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12000);
-  try {
-    const res = await fetch(`${SEARCH_URL}?${params}`, { headers: { 'X-API-Key': API_KEY }, signal: controller.signal });
-    if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      const error = new Error(`twitterapi.io ${res.status}: ${body.slice(0, 200)}`);
-      error.status = res.status;
-      throw error;
-    }
-    const json = await res.json();
-    const page = Array.isArray(json?.tweets) ? json.tweets : [];
-    recordSpend(page.length);
-    return { tweets: page, next: json?.has_next_page ? json.next_cursor : null };
-  } finally {
-    clearTimeout(timer);
-  }
+  const page = await reader(query, cursor);
+  recordSpend(page.tweets.length, page.costUsd);
+  return page;
 }
 
 async function pollGroup(group) {
@@ -502,7 +484,7 @@ function kickFastPolling() {
 
 async function start() {
   if (started || !isEnabled()) {
-    if (!isEnabled()) console.log('🐦 [x-feed] disabled (TWITTERAPI_IO_KEY not set)');
+    if (!isEnabled()) console.log('🐦 [x-feed] disabled (no X feed key)');
     return;
   }
   started = true;
