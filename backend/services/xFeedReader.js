@@ -24,7 +24,7 @@ module.exports = function createReader(env) {
         throw new Error(`${host} returned an invalid search page`);
       }
       const count = json.tweets.length;
-      const costUsd = blipbird ? count * 0.0003 : Math.max(1, count) * 0.00015;
+      const costUsd = Math.max(1, count) * (blipbird ? 0.0003 : 0.00015);
       return { tweets: json.tweets, next: json.has_next_page ? json.next_cursor : null, costUsd };
     } finally {
       clearTimeout(timer);

@@ -7,7 +7,7 @@
 // polled fast ONLY while someone has the X Tracker open; otherwise the poller
 // idles down. A daily budget cap slows everything further if ever exceeded.
 //
-// Env: X_FEED_BLIPBIRD_KEY (opt in to paid search at $0.30/1k returned posts)
+// Env: X_FEED_BLIPBIRD_KEY (opt in to paid search at $0.30/1k posts, $0.0003 minimum per successful page)
 //      TWITTERAPI_IO_KEY (legacy only; TwitterAPI.io has shut down)
 //      X_FEED_FAST_SECONDS (tier-1 interval while viewers are connected, default 8)
 //      X_FEED_IDLE_SECONDS (tier-1 interval with nobody watching, default 45)

@@ -21,9 +21,14 @@ test('the dedicated key opts in and prices raw results before the feed deduplica
   assert.equal(page.next, 'next');
 });
 
-test('empty pages have no minimum charge on Blipbird', async t => {
+test('two successful empty pages count separately without inventing posts', async t => {
   t.mock.method(global, 'fetch', async () => Response.json({ tweets: [] }));
-  assert.equal((await createReader({ X_FEED_BLIPBIRD_KEY: 'fresh' })('query')).costUsd, 0);
+  const read = createReader({ X_FEED_BLIPBIRD_KEY: 'fresh' });
+  const first = await read('query');
+  const second = await read('query', 'cursor');
+  assert.deepEqual(first.tweets, []);
+  assert.equal(first.costUsd + second.costUsd, 0.0006);
+  assert.equal((await createReader({ TWITTERAPI_IO_KEY: 'legacy' })('query')).costUsd, 0.00015);
 });
 
 test('legacy key stays on its own origin and a 410 is not retried', async t => {
